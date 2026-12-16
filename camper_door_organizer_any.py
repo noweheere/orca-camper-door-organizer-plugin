@@ -6,7 +6,7 @@
 # name = "Camper Door Organizer Generator"
 # description = "Parametric 3D Camper Door Organizer (33 Modules, 12-deg Driver/Passenger Hooks, Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs straight onto the active build plate."
 # author = "noweheere"
-# version = "2.0.0"
+# version = "2.1.0"
 # ///
 """Camper Door Organizer Generator — Single-file OrcaSlicer Hub Pages plugin by n0w3 / noweheere.
 
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import hashlib
 import html
 import http.server
 import io
@@ -47,7 +48,7 @@ import orca
 
 
 PLUGIN_TAG = "Camper Door Organizer Generator"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.1.0"
 ALLOWED_EXTERNAL_URLS = frozenset({
     "https://makerworld.com/de/@n0w3",
     "https://www.printables.com/@PierreNowotn_4027015/models",
@@ -82,6 +83,7 @@ LOCAL_ASSETS_HTML = os.path.join(PLUGIN_DIR, "assets", "Camper-Studio.html")
 
 ALLOWED_HOSTS = frozenset({"n0w3-camper.pages.dev"})
 STUDIO_REMOTE_URL = "https://n0w3-camper.pages.dev/"
+STUDIO_VERSION_URL = "https://n0w3-camper.pages.dev/version.json"
 MAX_HTML_BYTES = 25 * 1024 * 1024           # 25 MiB cap for studio bundle
 MAX_UPLOAD_BYTES = 120 * 1024 * 1024        # 120 MiB cap for generated STL/3MF/ZIP
 MAX_SET_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
@@ -212,6 +214,53 @@ class _AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
+def _cache_meta_path() -> str:
+    d = os.path.join(_storage_root(), "cache")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "Camper-Studio.meta.json")
+
+
+def _load_cache_sha() -> str:
+    try:
+        p = _cache_meta_path()
+        if os.path.isfile(p):
+            return str(json.loads(open(p, "r", encoding="utf-8").read()).get("sha256") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _save_cache_sha(sha: str) -> None:
+    try:
+        p = _cache_meta_path()
+        part = p + ".part"
+        with open(part, "w", encoding="utf-8") as f:
+            json.dump({"sha256": sha, "ts": int(time.time())}, f)
+        os.replace(part, p)
+    except Exception:
+        pass
+
+
+def _fetch_remote_sha(timeout: float = 4.0) -> str:
+    _assert_allowed_url(STUDIO_VERSION_URL)
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ctx),
+        _AllowlistRedirectHandler(),
+    )
+    req = urllib.request.Request(
+        STUDIO_VERSION_URL,
+        headers={
+            "User-Agent": f"OrcaSlicer-CamperDoorOrganizer/{PLUGIN_VERSION}",
+            "Accept": "application/json",
+        },
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        _assert_allowed_url(resp.geturl())
+        data = json.loads(resp.read(4096).decode("utf-8", errors="replace"))
+        return str(data.get("sha256") or "").strip()
+
+
 def _fetch_remote_studio_html(timeout: float = 30.0) -> bytes:
     _assert_allowed_url(STUDIO_REMOTE_URL)
     ctx = ssl.create_default_context()
@@ -246,6 +295,7 @@ def _fetch_remote_studio_html(timeout: float = 30.0) -> bytes:
     with open(part, "wb") as f:
         f.write(data)
     os.replace(part, cache_path)
+    _save_cache_sha(hashlib.sha256(data).hexdigest())
     return data
 
 
@@ -625,6 +675,7 @@ class _LocalStudioServer:
         self._cached_patched_bytes = None
         self._cached_source = ""
         self._last_refresh_warning = ""
+        self._startup_checked = False
 
     def ensure_started(self) -> int:
         with self.lock:
@@ -916,10 +967,26 @@ class _LocalStudioServer:
                 self._cached_patched_bytes = self._patch(raw)
                 return self._cached_patched_bytes
             if os.path.isfile(cache_path):
+                # Automatic lightweight 60-byte version.json SHA-256 check once per OrcaSlicer session!
+                if not self._startup_checked:
+                    self._startup_checked = True
+                    local_sha = _load_cache_sha()
+                    try:
+                        remote_sha = _fetch_remote_sha(timeout=4.0)
+                        if remote_sha and remote_sha != local_sha:
+                            fresh = _fetch_remote_studio_html(timeout=30.0)
+                            self._cached_source = "remote-auto"
+                            self._cached_patched_bytes = self._patch(fresh)
+                            return self._cached_patched_bytes
+                        self._cached_source = "cache-verified"
+                    except Exception:
+                        self._cached_source = "cache-offline"
                 raw = open(cache_path, "rb").read()
-                self._cached_source = "cache"
+                if not self._cached_source:
+                    self._cached_source = "cache"
                 self._cached_patched_bytes = self._patch(raw)
                 return self._cached_patched_bytes
+            self._startup_checked = True
             raw = _fetch_remote_studio_html()
             self._cached_source = "remote"
             self._cached_patched_bytes = self._patch(raw)
