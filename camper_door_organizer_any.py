@@ -3,10 +3,10 @@
 # dependencies = []
 #
 # [tool.orcaslicer.plugin]
-# name = "Camper Door Organizer Generator"
-# description = "Parametric 3D Camper Door Organizer (33 Modules, 12-deg Driver/Passenger Hooks, Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs straight onto the active build plate."
+# name = "Camper Studio"
+# description = "Parametric 3D Camper Studio (37 Modules, 12-deg & 0-deg Door Hooks, Embossed Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs & sets straight onto your Prepare build plate."
 # author = "noweheere"
-# version = "2.1.0"
+# version = "2.2.0"
 # ///
 """Camper Door Organizer Generator — Single-file OrcaSlicer Hub Pages plugin by n0w3 / noweheere.
 
@@ -47,8 +47,8 @@ import zipfile
 import orca
 
 
-PLUGIN_TAG = "Camper Door Organizer Generator"
-PLUGIN_VERSION = "2.1.0"
+PLUGIN_TAG = "Camper Studio"
+PLUGIN_VERSION = "2.2.0"
 ALLOWED_EXTERNAL_URLS = frozenset({
     "https://makerworld.com/de/@n0w3",
     "https://www.printables.com/@PierreNowotn_4027015/models",
@@ -1224,7 +1224,7 @@ class CamperDoorOrganizerPage(orca.pages.PagesPluginCapabilityBase):
         self._history = None
 
     def get_name(self):
-        return "Camper Organizer"
+        return "Camper Studio"
 
     def get_icon(self):
         return "topbar_store"
