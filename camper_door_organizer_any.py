@@ -6,7 +6,7 @@
 # name = "Camper Door Organizer Generator"
 # description = "Parametric 3D Camper Door Organizer (33 Modules, 12-deg Driver/Passenger Hooks, Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs straight onto the active build plate."
 # author = "noweheere"
-# version = "1.3.0"
+# version = "2.0.0"
 # ///
 """Camper Door Organizer Generator — Single-file OrcaSlicer Hub Pages plugin by n0w3 / noweheere.
 
@@ -47,7 +47,7 @@ import orca
 
 
 PLUGIN_TAG = "Camper Door Organizer Generator"
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "2.0.0"
 ALLOWED_EXTERNAL_URLS = frozenset({
     "https://makerworld.com/de/@n0w3",
     "https://www.printables.com/@PierreNowotn_4027015/models",
@@ -451,10 +451,45 @@ INJECTED_BRIDGE_SCRIPT = r"""
     } catch (e) {}
   }
 
-  // Listen for commands from the Orca top bar (e.g. "Send Set to Prepare Plate")
+  // Expose native OrcaSlicer Bridge directly to Camper Studio (zero duplicate UI!)
+  const bridge = {
+    autoLoad: true,
+    tourSeen: false,
+    history: [],
+    openFolder() { notifyParent({ event: "orca_cmd", payload: { command: "open_folder" } }); },
+    toggleAutoLoad() {
+      bridge.autoLoad = !bridge.autoLoad;
+      notifyParent({ event: "orca_cmd", payload: { command: "set_auto_load", enabled: bridge.autoLoad } });
+      window.dispatchEvent(new Event("orca-bridge-updated"));
+    },
+    refreshStudio() {
+      showToast("Suche Studio-Update (n0w3-camper.pages.dev)...", false);
+      notifyParent({ event: "orca_cmd", payload: { command: "refresh" } });
+    },
+    loadPath(path) { notifyParent({ event: "orca_cmd", payload: { command: "load_path", path } }); },
+    openExternal(url) { notifyParent({ event: "orca_cmd", payload: { command: "open_external", url } }); },
+    markTourSeen() {
+      bridge.tourSeen = true;
+      notifyParent({ event: "orca_cmd", payload: { command: "set_tour_seen" } });
+    }
+  };
+  window.__ORCA_BRIDGE__ = bridge;
+
+  // Listen for state/commands from the Orca outer wrapper
   window.addEventListener("message", function (ev) {
     const d = ev.data || {};
     if (d.target !== "camper-studio-bridge") return;
+    if (d.command === "orca_state") {
+      if (typeof d.auto_load === "boolean") bridge.autoLoad = d.auto_load;
+      if (typeof d.tour_seen === "boolean") bridge.tourSeen = d.tour_seen;
+      if (Array.isArray(d.history)) bridge.history = d.history;
+      window.dispatchEvent(new Event("orca-bridge-updated"));
+      return;
+    }
+    if (d.command === "orca_toast") {
+      showToast(d.text || "", d.kind === "err");
+      return;
+    }
     if (d.command === "trigger_set_export") {
       const setBtn = document.getElementById("set");
       if (setBtn && !setBtn.disabled) {
@@ -842,11 +877,16 @@ class _LocalStudioServer:
     def _patch(self, raw_bytes: bytes) -> bytes:
         text = raw_bytes.decode("utf-8", errors="replace")
         lower = text.lower()
-        idx = lower.rfind("</body>")
+        # Inject BEFORE the main <script> bundle so window.__ORCA_BRIDGE__ exists at studio boot!
+        idx = lower.rfind("<script>")
         if idx != -1:
             patched = text[:idx] + INJECTED_BRIDGE_SCRIPT + text[idx:]
         else:
-            patched = text + INJECTED_BRIDGE_SCRIPT
+            b_idx = lower.rfind("</body>")
+            if b_idx != -1:
+                patched = text[:b_idx] + INJECTED_BRIDGE_SCRIPT + text[b_idx:]
+            else:
+                patched = text + INJECTED_BRIDGE_SCRIPT
         return patched.encode("utf-8")
 
     def get_patched_html(self, force_refresh: bool = False) -> bytes:
@@ -887,11 +927,11 @@ class _LocalStudioServer:
 
 
 # --------------------------------------------------------------------------- #
-# Compact Outer Tab UI (Auto-retry loader, Send Set to Plate CTA, Quick Tour)
+# Minimal Full-Viewport Tab Wrapper (v2.0.0 — zero UI duplication!)
+# Tour, About (7 Profiles), Slicer Menu, Favicon & Set-to-Plate live natively
+# inside Camper Studio and talk to OrcaSlicer via window.__ORCA_BRIDGE__.
 # --------------------------------------------------------------------------- #
 def _build_wrapper_html(port: int, cfg: dict) -> str:
-    auto_on = "true" if cfg.get("auto_load_into_plate", True) else "false"
-    tour_seen = "true" if cfg.get("tour_seen", False) else "false"
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -902,345 +942,66 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
     margin: 0; padding: 0; width: 100%; height: 100%;
     overflow: hidden; background: #14171c; color: #e5e7eb;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    display: flex; flex-direction: column;
   }}
-  .orca-bar {{
-    height: 44px; min-height: 44px;
-    background: #1b2028; border-bottom: 1px solid #2b3340;
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 0 12px; gap: 10px; font-size: 12.5px; position: relative; z-index: 30;
-  }}
-  .orca-left {{ display: flex; align-items: center; gap: 10px; min-width: 0; }}
-  .badge {{
-    background: #ea580c; color: #fff; font-weight: 700;
-    padding: 2px 8px; border-radius: 999px; font-size: 11px; letter-spacing: 0.3px; flex-shrink: 0;
-  }}
-  .status {{
-    color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }}
-  .status.ok {{ color: #4ade80; }}
-  .status.warn {{ color: #fbbf24; }}
-  .status.err {{ color: #f87171; }}
-  .orca-actions {{ display: flex; align-items: center; gap: 6px; flex-shrink: 0; }}
-  select, button {{
-    background: #27303f; color: #e5e7eb; border: 1px solid #39465c;
-    border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer;
-    transition: background .15s, box-shadow .15s;
-  }}
-  select {{ max-width: 190px; }}
-  button:hover, select:hover {{ background: #334155; }}
-  button.primary {{
-    background: #ea580c; border-color: #f97316; color: #fff; font-weight: 700;
-    padding: 5px 11px;
-  }}
-  button.primary:hover {{ background: #c2410c; }}
-  button.active {{ background: #0f766e; border-color: #14b8a6; color: #fff; }}
-  button:disabled, select:disabled {{ opacity: 0.45; cursor: default; }}
-  .tour-focus {{
-    box-shadow: 0 0 0 2px #fbbf24, 0 0 16px rgba(251,191,36,.7) !important;
-    position: relative; z-index: 50;
-  }}
-  .stage {{ flex: 1; position: relative; width: 100%; overflow: hidden; }}
-  iframe {{ width: 100%; height: 100%; border: 0; background: #0f1217; display: block; }}
+  iframe {{ width: 100%; height: 100%; border: 0; display: block; background: #0f1217; }}
   .overlay {{
-    position: absolute; inset: 0; z-index: 20;
-    background: rgba(15, 18, 23, 0.94);
+    position: fixed; inset: 0; z-index: 20;
+    background: rgba(15, 18, 23, 0.96);
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     gap: 14px; text-align: center; padding: 24px;
   }}
   .overlay.hidden {{ display: none; }}
   .spinner {{
-    width: 34px; height: 34px; border-radius: 50%;
+    width: 36px; height: 36px; border-radius: 50%;
     border: 3px solid #2b3340; border-top-color: #ea580c;
     animation: spin 0.85s linear infinite;
   }}
   @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
-  .tour-backdrop {{
-    position: fixed; inset: 0; z-index: 40;
-    background: rgba(10, 13, 18, 0.72);
-    display: flex; align-items: center; justify-content: center; padding: 20px;
+  button.primary {{
+    background: #ea580c; border: 1px solid #f97316; color: #fff; font-weight: 700;
+    border-radius: 8px; padding: 8px 16px; font-size: 13px; cursor: pointer;
   }}
-  .tour-backdrop.hidden {{ display: none; }}
-  .tour-card {{
-    width: 440px; max-width: 92vw; background: #1b2028;
-    border: 1px solid #39465c; border-radius: 14px;
-    padding: 20px 22px; box-shadow: 0 20px 50px rgba(0,0,0,.6);
-  }}
-  .tour-step-tag {{
-    display: inline-block; background: rgba(234,88,12,.18); color: #fb923c;
-    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; margin-bottom: 8px;
-  }}
-  .tour-card h3 {{ margin: 0 0 8px; font-size: 17px; color: #f8fafc; }}
-  .tour-card p {{ margin: 0 0 18px; font-size: 13.5px; line-height: 1.5; color: #cbd5e1; }}
-  .tour-footer {{ display: flex; align-items: center; justify-content: space-between; }}
-  .tour-dots {{ display: flex; gap: 6px; }}
-  .tour-dot {{ width: 8px; height: 8px; border-radius: 50%; background: #334155; }}
-  .tour-dot.on {{ background: #ea580c; }}
-  .tour-btns {{ display: flex; gap: 8px; }}
-  .about-card {{
-    width: 560px; max-width: 94vw; max-height: 88vh; overflow-y: auto;
-    background: #1b2028; border: 1px solid #39465c; border-radius: 14px;
-    padding: 20px 22px; box-shadow: 0 22px 55px rgba(0,0,0,.65);
-  }}
-  .about-head {{ display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }}
-  .about-head h3 {{ margin: 0; font-size: 17px; color: #f8fafc; }}
-  .about-head .sub {{ font-size: 12px; color: #94a3b8; margin-top: 2px; }}
-  .about-pitch {{ font-size: 13px; color: #cbd5e1; line-height: 1.45; margin: 0 0 14px; }}
-  .profile-grid {{
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px;
-  }}
-  .profile-item {{
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    background: #14171c; border: 1px solid #2b3340; border-radius: 9px;
-    padding: 9px 11px; text-align: left; width: 100%; box-sizing: border-box;
-    transition: border-color .15s, background .15s, transform .1s;
-  }}
-  .profile-item:hover {{ border-color: #ea580c; background: #1e2430; transform: translateY(-1px); }}
-  .profile-item.wide {{ grid-column: span 2; }}
-  .p-name {{ font-weight: 700; font-size: 12.5px; color: #f8fafc; display: flex; align-items: center; gap: 6px; }}
-  .p-dot {{ width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }}
-  .p-sub {{ font-size: 11px; color: #94a3b8; margin-top: 2px; }}
-  .p-arrow {{ color: #fb923c; font-weight: 700; font-size: 13px; flex-shrink: 0; }}
-  .about-links {{ display: flex; flex-wrap: wrap; gap: 6px; padding-top: 10px; border-top: 1px solid #2b3340; }}
-  .about-foot {{ display: flex; justify-content: space-between; align-items: center; margin-top: 14px; }}
+  button.primary:hover {{ background: #c2410c; }}
 </style>
 </head>
 <body>
-  <div class="orca-bar">
-    <div class="orca-left">
-      <img src="{FAVICON_DATA_URI}" alt="Camper Organizer" width="24" height="24" style="border-radius:6px;flex-shrink:0;">
-      <span class="badge">n0w3 • v{PLUGIN_VERSION}</span>
-      <span id="status" class="status">Loading Camper Door Organizer Studio...</span>
-    </div>
-    <div class="orca-actions">
-      <button id="btn-send-set" class="primary" title="Export complete set and load onto Prepare build plate">Set to Prepare Plate</button>
-      <select id="sel-history" disabled title="Previously generated STLs"><option value="">History (0)</option></select>
-      <button id="btn-load-sel" disabled>Load</button>
-      <button id="btn-auto" class="{'active' if auto_on == 'true' else ''}">Auto-Load: {'ON' if auto_on == 'true' else 'OFF'}</button>
-      <button id="btn-refresh" title="Fetch latest update from n0w3-camper.pages.dev">Update</button>
-      <button id="btn-folder" title="Open generated STL folder">Folder</button>
-      <button id="btn-tour" title="Quick Tour">? Tour</button>
-      <button id="btn-about" title="About & Creator Profiles">About</button>
-    </div>
-  </div>
-  <div class="stage">
-    <iframe id="studio-frame" src="about:blank" allow="clipboard-write"></iframe>
-    <div id="boot-overlay" class="overlay">
-      <div class="spinner"></div>
-      <div id="boot-title" style="font-size:15px;font-weight:600;">Camper Door Organizer Studio</div>
-      <div id="boot-sub" style="font-size:12.5px;color:#94a3b8;max-width:420px;">Waiting for permissions & loading 3D Studio...</div>
-      <button id="btn-boot-retry" class="primary" style="display:none;margin-top:4px;">Retry</button>
-    </div>
-  </div>
-  <div id="tour-overlay" class="tour-backdrop hidden">
-    <div class="tour-card">
-      <div id="tour-tag" class="tour-step-tag">1 / 4</div>
-      <h3 id="tour-title"></h3>
-      <p id="tour-body"></p>
-      <div class="tour-footer">
-        <div id="tour-dots" class="tour-dots"></div>
-        <div class="tour-btns">
-          <button id="tour-skip">Skip</button>
-          <button id="tour-next" class="primary">Next</button>
-        </div>
-      </div>
-    </div>
-  </div>
-  <div id="about-overlay" class="tour-backdrop hidden">
-    <div class="about-card">
-      <div class="about-head">
-        <img src="{FAVICON_DATA_URI}" alt="Camper Organizer" width="40" height="40" style="border-radius:10px;flex-shrink:0;">
-        <div>
-          <h3>Camper Door Organizer Generator</h3>
-          <div class="sub">v{PLUGIN_VERSION} • by <strong>n0w3 / noweheere</strong> • MIT License</div>
-        </div>
-      </div>
-      <p id="about-pitch" class="about-pitch"></p>
-      <div id="profile-grid" class="profile-grid"></div>
-      <div class="about-links">
-        <button class="ext-link" data-url="https://n0w3-camper.pages.dev">🌐 n0w3-camper.pages.dev</button>
-        <button class="ext-link" data-url="https://github.com/noweheere/orca-camper-door-organizer-plugin">💻 GitHub Repo</button>
-        <button class="ext-link" data-url="https://cloud.orcaslicer.com/app/plugins/shared-plugins/3007fa3d-a9aa-4009-b229-4212c742b6d5">🐋 Orca Cloud Hub</button>
-      </div>
-      <div class="about-foot">
-        <span style="font-size:11.5px;color:#64748b;">Fiat Ducato • Jumper • Boxer • ProMaster • Movano</span>
-        <button id="about-close" class="primary">Close</button>
-      </div>
-    </div>
+  <iframe id="studio-frame" src="about:blank" allow="clipboard-write"></iframe>
+  <div id="boot-overlay" class="overlay">
+    <img src="{FAVICON_DATA_URI}" alt="Camper Studio" width="44" height="44" style="border-radius:10px;">
+    <div class="spinner"></div>
+    <div style="font-size:15px;font-weight:700;">Camper Door Organizer Studio • v{PLUGIN_VERSION}</div>
+    <div id="boot-sub" style="font-size:12.5px;color:#94a3b8;max-width:420px;">Loading 3D Studio...</div>
+    <button id="btn-boot-retry" class="primary" style="display:none;margin-top:4px;">Retry</button>
   </div>
 <script>
   const isDE = (navigator.language || "").toLowerCase().startsWith("de");
   const T = isDE ? {{
-    ready: "Bereit — klicke 'Set auf Druckplatte' oder exportiere einzelne STLs direkt ins Prepare-Tab!",
     bootSub: "Warte auf Freigaben & lade 3D-Studio von n0w3-camper.pages.dev...",
     bootRetry: (n) => "Warte auf Freigaben / Netzwerk... automatischer Versuch " + n,
     bootFail: "Konnte Studio nicht laden. Bitte Internetverbindung prüfen und erneut versuchen.",
     retryBtn: "Erneut versuchen",
-    sendSet: "Set auf Druckplatte",
-    sendingSet: "Exportiere komplettes Set & sende aufs Prepare-Druckbett...",
-    setLoaded: (cnt) => "✓ Komplettes Set (" + cnt + " STLs) direkt aufs Prepare-Druckbett geladen!",
-    setSaved: (cnt) => "✓ Set gespeichert (" + cnt + " STLs)",
-    histEmpty: "Verlauf (0)",
-    load: "Laden",
-    autoOn: "Auto-Load: AN",
-    autoOff: "Auto-Load: AUS",
-    update: "Update",
-    folder: "Ordner",
-    tourBtn: "? Tour",
-    aboutBtn: "Über",
-    aboutClose: "Schließen",
-    aboutPitch: "Gefällt dir der Camper Door Organizer Generator? Folge mir auf allen 7 3D-Druck-Plattformen für mehr Camper-Mods, 12°-Becherhalter, 33-in-1-Module & fertige Druckprofile!",
-    profiles: [
-      {{ name: "MakerWorld", sub: "@n0w3 • inkl. Parametric Model Maker #3834520", color: "#22c55e", url: "https://makerworld.com/de/@n0w3" }},
-      {{ name: "Printables", sub: "@PierreNowotn_4027015 • alle STLs & 12°-Version", color: "#f97316", url: "https://www.printables.com/@PierreNowotn_4027015/models" }},
-      {{ name: "Thingiverse", sub: "n0w3 • kostenlose Open-Source-Designs", color: "#3b82f6", url: "https://www.thingiverse.com/n0w3/designs" }},
-      {{ name: "Creality Cloud", sub: "@n0w3 • inkl. K2, K1C & Hi Druckprofile", color: "#38bdf8", url: "https://www.crealitycloud.com/de/user/@n0w3/model" }},
-      {{ name: "Thangs", sub: "n0w3 • 3D-Modelle & interaktive Vorschau", color: "#a855f7", url: "https://thangs.com/designer/n0w3" }},
-      {{ name: "Cults3D", sub: "n0w3 • komplette Camper-Organizer-Packs", color: "#ec4899", url: "https://cults3d.com/de/benutzer/n0w3" }},
-      {{ name: "Anycubic Makeronline", sub: "@n0w3_5288177 • 33-in-1 Modular Door System", color: "#06b6d4", url: "https://www.makeronline.com/en/model/33-in-1%20Modular%20Campervan%20Door%20Organizer%20Pack%20(3-Y-Rail,%20Ducato%2FJumper%2FBoxer)/862188.html", wide: true }}
-    ],
-    updating: "Suche Update von n0w3-camper.pages.dev...",
-    updated: "✓ Generator aktualisiert (n0w3-camper.pages.dev)!",
-    offlineFallback: "Offline — bestehender Cache bleibt aktiv.",
-    loaded: (n, kb) => "✓ " + n + " (" + kb + " KB) direkt aufs Prepare-Druckbett geladen!",
-    saved: (n) => "✓ " + n + " gespeichert (Auto-Load AUS)",
-    savedFile: (n) => "✓ Datei gespeichert: " + n,
-    skip: "Überspringen",
-    next: "Weiter",
-    done: "Los geht's!",
-    tour: [
-      {{
-        title: "1. Fahrzeug & Türhaken einstellen",
-        body: "Wähle links im Studio dein Fahrzeug, Türseite, Weite und Tiefe. Tipp: Drucke zuerst die Passprobe, um die Maße an deiner Tür zu prüfen.",
-        focus: null
-      }},
-      {{
-        title: "2. Aus 33 Modulen dein Set bauen",
-        body: "Klicke im 3D-Studio auf + bei freien Schienenplätzen, um Becherhalter, Müllbox, Halterungen und Fächer frei zu kombinieren.",
-        focus: null
-      }},
-      {{
-        title: "3. Mit 1 Klick auf die Prepare-Druckplatte",
-        body: "Klicke oben auf den orangen Button 'Set auf Druckplatte' — das komplette Set (Haken, Passprobe & alle Module) wird automatisch entpackt und direkt im Prepare-Tab geladen!",
-        focus: "btn-send-set"
-      }},
-      {{
-        title: "4. Verlauf, Auto-Load & Updates",
-        body: "Über 'Verlauf' lädst du frühere Teile jederzeit wieder aufs Druckbett. Über 'Update' holst du dir neue Module direkt von n0w3-camper.pages.dev (funktioniert danach auch offline).",
-        focus: "sel-history"
-      }}
-    ]
+    updated: "✓ Studio aktualisiert (n0w3-camper.pages.dev)!",
+    offlineFallback: "Offline — bestehender Cache bleibt aktiv."
   }} : {{
-    ready: "Ready — click 'Set to Prepare Plate' or export any STL straight onto your Prepare plate!",
     bootSub: "Waiting for permissions & loading 3D Studio from n0w3-camper.pages.dev...",
     bootRetry: (n) => "Waiting for permissions / network... auto-retry " + n,
     bootFail: "Could not load Studio. Please check your internet connection and retry.",
     retryBtn: "Retry now",
-    sendSet: "Set to Prepare Plate",
-    sendingSet: "Exporting complete set & sending to Prepare build plate...",
-    setLoaded: (cnt) => "✓ Complete set (" + cnt + " STLs) loaded onto Prepare build plate!",
-    setSaved: (cnt) => "✓ Set saved (" + cnt + " STLs)",
-    histEmpty: "History (0)",
-    load: "Load",
-    autoOn: "Auto-Load: ON",
-    autoOff: "Auto-Load: OFF",
-    update: "Update",
-    folder: "Folder",
-    tourBtn: "? Tour",
-    aboutBtn: "About",
-    aboutClose: "Close",
-    aboutPitch: "Enjoying the Camper Door Organizer Generator? Follow me across all 7 3D-printing platforms for more campervan mods, 12° level holders, 33-in-1 modules & ready-to-print profiles!",
-    profiles: [
-      {{ name: "MakerWorld", sub: "@n0w3 • incl. Parametric Model Maker #3834520", color: "#22c55e", url: "https://makerworld.com/de/@n0w3" }},
-      {{ name: "Printables", sub: "@PierreNowotn_4027015 • all STLs & 12° mounts", color: "#f97316", url: "https://www.printables.com/@PierreNowotn_4027015/models" }},
-      {{ name: "Thingiverse", sub: "n0w3 • free open-source designs", color: "#3b82f6", url: "https://www.thingiverse.com/n0w3/designs" }},
-      {{ name: "Creality Cloud", sub: "@n0w3 • incl. K2, K1C & Hi print profiles", color: "#38bdf8", url: "https://www.crealitycloud.com/de/user/@n0w3/model" }},
-      {{ name: "Thangs", sub: "n0w3 • 3D models & interactive preview", color: "#a855f7", url: "https://thangs.com/designer/n0w3" }},
-      {{ name: "Cults3D", sub: "n0w3 • complete camper organizer packs", color: "#ec4899", url: "https://cults3d.com/de/benutzer/n0w3" }},
-      {{ name: "Anycubic Makeronline", sub: "@n0w3_5288177 • 33-in-1 Modular Door System", color: "#06b6d4", url: "https://www.makeronline.com/en/model/33-in-1%20Modular%20Campervan%20Door%20Organizer%20Pack%20(3-Y-Rail,%20Ducato%2FJumper%2FBoxer)/862188.html", wide: true }}
-    ],
-    updating: "Checking n0w3-camper.pages.dev for updates...",
-    updated: "✓ Generator updated from n0w3-camper.pages.dev!",
-    offlineFallback: "Offline — kept existing local cache.",
-    loaded: (n, kb) => "✓ Loaded " + n + " (" + kb + " KB) onto Prepare build plate!",
-    saved: (n) => "✓ Saved " + n + " (Auto-Load OFF)",
-    savedFile: (n) => "✓ Saved file: " + n,
-    skip: "Skip",
-    next: "Next",
-    done: "Let's go!",
-    tour: [
-      {{
-        title: "1. Configure Vehicle & Door Hook",
-        body: "Pick your camper model, door side, gap and depth on the left. Tip: print the quick Fit Gauge first to verify your door dimensions.",
-        focus: null
-      }},
-      {{
-        title: "2. Combine 33+ Modular Add-ons",
-        body: "Click + on free rail slots in the 3D Studio to snap cup holders, trash bins, phone mounts and trays onto the 3 Y-rails.",
-        focus: null
-      }},
-      {{
-        title: "3. Send Entire Set to Prepare Plate",
-        body: "Hit the orange 'Set to Prepare Plate' button at the top — all STLs in your set (hook, fit gauge & modules) are extracted and dropped straight onto your Prepare build plate!",
-        focus: "btn-send-set"
-      }},
-      {{
-        title: "4. History, Auto-Load & Updates",
-        body: "Use 'History' to re-load previously generated parts anytime, and 'Update' to fetch new modules from n0w3-camper.pages.dev (works offline once cached).",
-        focus: "sel-history"
-      }}
-    ]
+    updated: "✓ Studio updated from n0w3-camper.pages.dev!",
+    offlineFallback: "Offline — kept existing local cache."
   }};
 
-  let autoLoad = {auto_on};
-  let tourSeen = {tour_seen};
-  try {{
-    if (localStorage.getItem("n0w3_camper_tour_seen") === "1") tourSeen = true;
-  }} catch (e) {{}}
-
-  const statusEl = document.getElementById("status");
-  const btnSendSet = document.getElementById("btn-send-set");
-  const selHistory = document.getElementById("sel-history");
-  const btnLoadSel = document.getElementById("btn-load-sel");
-  const btnAuto = document.getElementById("btn-auto");
-  const btnRefresh = document.getElementById("btn-refresh");
-  const btnFolder = document.getElementById("btn-folder");
-  const btnTour = document.getElementById("btn-tour");
-  const btnAbout = document.getElementById("btn-about");
-  const aboutOverlay = document.getElementById("about-overlay");
-  const aboutPitch = document.getElementById("about-pitch");
-  const profileGrid = document.getElementById("profile-grid");
-  const aboutClose = document.getElementById("about-close");
   const frame = document.getElementById("studio-frame");
   const bootOverlay = document.getElementById("boot-overlay");
   const bootSub = document.getElementById("boot-sub");
   const btnBootRetry = document.getElementById("btn-boot-retry");
-
-  const tourOverlay = document.getElementById("tour-overlay");
-  const tourTag = document.getElementById("tour-tag");
-  const tourTitle = document.getElementById("tour-title");
-  const tourBody = document.getElementById("tour-body");
-  const tourDots = document.getElementById("tour-dots");
-  const tourSkip = document.getElementById("tour-skip");
-  const tourNext = document.getElementById("tour-next");
-
-  btnSendSet.textContent = T.sendSet;
-  btnLoadSel.textContent = T.load;
-  btnRefresh.textContent = T.update;
-  btnFolder.textContent = T.folder;
-  btnTour.textContent = T.tourBtn;
-  btnAbout.textContent = T.aboutBtn;
-  aboutClose.textContent = T.aboutClose;
-  aboutPitch.textContent = T.aboutPitch;
-  btnBootRetry.textContent = T.retryBtn;
   bootSub.textContent = T.bootSub;
-  btnAuto.textContent = autoLoad ? T.autoOn : T.autoOff;
-  tourSkip.textContent = T.skip;
+  btnBootRetry.textContent = T.retryBtn;
 
-  function setStatus(text, cls) {{
-    statusEl.textContent = text;
-    statusEl.className = "status" + (cls ? " " + cls : "");
-  }}
+  let bootAttempts = 0;
+  let studioLoaded = false;
+  let bootTimer = null;
+  let lastState = null;
 
   function postOrca(obj) {{
     try {{
@@ -1250,85 +1011,13 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
     }} catch (e) {{}}
   }}
 
-  // ---- Interactive 4-Step Quick Tour ----
-  let tourIdx = 0;
-  function clearTourFocus() {{
-    document.querySelectorAll(".tour-focus").forEach(el => el.classList.remove("tour-focus"));
+  function pushToFrame(obj) {{
+    try {{
+      if (frame.contentWindow) {{
+        frame.contentWindow.postMessage(Object.assign({{ target: "camper-studio-bridge" }}, obj), "*");
+      }}
+    }} catch (e) {{}}
   }}
-  function renderTourStep() {{
-    clearTourFocus();
-    const step = T.tour[tourIdx];
-    tourTag.textContent = (tourIdx + 1) + " / " + T.tour.length;
-    tourTitle.textContent = step.title;
-    tourBody.textContent = step.body;
-    tourNext.textContent = (tourIdx === T.tour.length - 1) ? T.done : T.next;
-    tourDots.innerHTML = "";
-    T.tour.forEach((_, i) => {{
-      const d = document.createElement("span");
-      d.className = "tour-dot" + (i === tourIdx ? " on" : "");
-      tourDots.appendChild(d);
-    }});
-    if (step.focus) {{
-      const el = document.getElementById(step.focus);
-      if (el) el.classList.add("tour-focus");
-    }}
-  }}
-  function openTour() {{
-    tourIdx = 0;
-    renderTourStep();
-    tourOverlay.classList.remove("hidden");
-  }}
-  function closeTour() {{
-    clearTourFocus();
-    tourOverlay.classList.add("hidden");
-    tourSeen = true;
-    try {{ localStorage.setItem("n0w3_camper_tour_seen", "1"); }} catch (e) {{}}
-    postOrca({{ command: "set_tour_seen" }});
-  }}
-  tourSkip.addEventListener("click", closeTour);
-  tourNext.addEventListener("click", () => {{
-    if (tourIdx < T.tour.length - 1) {{
-      tourIdx++;
-      renderTourStep();
-    }} else {{
-      closeTour();
-    }}
-  }});
-  btnTour.addEventListener("click", openTour);
-
-  // ---- About Popup (All 7 Creator Profiles) ----
-  function openExternalUrl(url) {{
-    if (window.orca && typeof window.orca.postMessage === "function") {{
-      postOrca({{ command: "open_external", url: url }});
-    }} else {{
-      window.open(url, "_blank", "noopener");
-    }}
-  }}
-  T.profiles.forEach(p => {{
-    const b = document.createElement("button");
-    b.className = "profile-item" + (p.wide ? " wide" : "");
-    b.innerHTML =
-      '<div><div class="p-name"><span class="p-dot" style="background:' + p.color + '"></span>' + p.name + '</div>' +
-      '<div class="p-sub">' + p.sub + '</div></div><span class="p-arrow">↗</span>';
-    b.addEventListener("click", () => openExternalUrl(p.url));
-    profileGrid.appendChild(b);
-  }});
-  document.querySelectorAll(".ext-link").forEach(el => {{
-    el.addEventListener("click", () => openExternalUrl(el.getAttribute("data-url")));
-  }});
-  btnAbout.addEventListener("click", () => aboutOverlay.classList.remove("hidden"));
-  aboutClose.addEventListener("click", () => aboutOverlay.classList.add("hidden"));
-  aboutOverlay.addEventListener("click", (ev) => {{
-    if (ev.target === aboutOverlay) aboutOverlay.classList.add("hidden");
-  }});
-  document.addEventListener("keydown", (ev) => {{
-    if (ev.key === "Escape") aboutOverlay.classList.add("hidden");
-  }});
-
-  // ---- Auto-Retry Boot Loader via native Orca IPC (zero CORS / PNA issues!) ----
-  let bootAttempts = 0;
-  let studioLoaded = false;
-  let bootTimer = null;
 
   function loadStudioFrame() {{
     frame.src = "http://127.0.0.1:{port}/?t=" + Date.now();
@@ -1336,8 +1025,7 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
       if (!studioLoaded) {{
         studioLoaded = true;
         bootOverlay.classList.add("hidden");
-        setStatus(T.ready, "");
-        if (!tourSeen) openTour();
+        if (lastState) pushToFrame(Object.assign({{ command: "orca_state" }}, lastState));
       }}
     }}, 2500);
   }}
@@ -1360,11 +1048,8 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
     if (bootAttempts > 1) bootSub.textContent = T.bootRetry(bootAttempts);
     if (window.orca && typeof window.orca.postMessage === "function") {{
       postOrca({{ command: "prepare" }});
-      // Safety watchdog in case host IPC drops a message during modal permission dialogs
       clearTimeout(bootTimer);
-      bootTimer = setTimeout(() => {{
-        if (!studioLoaded) scheduleBootRetry("");
-      }}, 8000);
+      bootTimer = setTimeout(() => {{ if (!studioLoaded) scheduleBootRetry(""); }}, 8000);
     }} else {{
       fetch("http://127.0.0.1:{port}/api/prepare?t=" + Date.now())
         .then(r => r.json())
@@ -1377,124 +1062,42 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
   }}
   btnBootRetry.addEventListener("click", () => {{ bootAttempts = 0; bootStudio(); }});
 
-  function renderHistory(items) {{
-    selHistory.innerHTML = "";
-    if (!items || !items.length) {{
-      const o = document.createElement("option");
-      o.value = "";
-      o.textContent = T.histEmpty;
-      selHistory.appendChild(o);
-      selHistory.disabled = true;
-      btnLoadSel.disabled = true;
-      return;
-    }}
-    items.forEach((it, idx) => {{
-      const o = document.createElement("option");
-      o.value = it.path;
-      o.textContent = (idx === 0 ? "★ " : "") + it.filename + " (" + it.size_kb + " KB)";
-      selHistory.appendChild(o);
-    }});
-    selHistory.disabled = false;
-    btnLoadSel.disabled = false;
-  }}
-
-  btnSendSet.addEventListener("click", () => {{
-    setStatus(T.sendingSet, "");
-    try {{
-      frame.contentWindow.postMessage({{ target: "camper-studio-bridge", command: "trigger_set_export" }}, "*");
-    }} catch (e) {{
-      setStatus("Error: " + String(e), "err");
-    }}
-  }});
-
-  btnAuto.addEventListener("click", () => {{
-    autoLoad = !autoLoad;
-    btnAuto.className = autoLoad ? "active" : "";
-    btnAuto.textContent = autoLoad ? T.autoOn : T.autoOff;
-    postOrca({{ command: "set_auto_load", enabled: autoLoad }});
-  }});
-
-  btnLoadSel.addEventListener("click", () => {{
-    const p = selHistory.value;
-    if (!p) return;
-    postOrca({{ command: "load_path", path: p }});
-  }});
-
-  btnRefresh.addEventListener("click", () => {{
-    setStatus(T.updating, "");
-    if (window.orca && typeof window.orca.postMessage === "function") {{
-      postOrca({{ command: "refresh" }});
-      return;
-    }}
-    fetch("http://127.0.0.1:{port}/api/refresh", {{ method: "POST" }})
-      .then(r => r.json())
-      .then(res => {{
-        if (res && res.ok) {{
-          frame.src = "http://127.0.0.1:{port}/?t=" + Date.now();
-          setStatus(T.updated, "ok");
-        }} else {{
-          setStatus(T.offlineFallback, "warn");
-        }}
-      }})
-      .catch(() => setStatus(T.offlineFallback, "warn"));
-  }});
-
-  btnFolder.addEventListener("click", () => postOrca({{ command: "open_folder" }}));
-
   window.addEventListener("message", (ev) => {{
     const d = ev.data || {{}};
     if (d.source !== "camper-studio-bridge") return;
     if (d.event === "bridge_ready") {{
       studioLoaded = true;
       bootOverlay.classList.add("hidden");
-      setStatus(T.ready, "");
-      if (!tourSeen) openTour();
-    }} else if (d.event === "progress") {{
-      setStatus(d.text || "Exporting...", "");
-    }} else if (d.event === "set_saved") {{
-      if (Array.isArray(d.history)) renderHistory(d.history);
-      setStatus(d.loaded ? T.setLoaded(d.count || 0) : T.setSaved(d.count || 0), "ok");
-    }} else if (d.event === "saved") {{
-      if (Array.isArray(d.history)) renderHistory(d.history);
-      if (d.is_model) {{
-        setStatus(d.loaded ? T.loaded(d.filename, d.size_kb) : T.saved(d.filename), "ok");
-      }} else {{
-        setStatus(T.savedFile(d.filename), "ok");
-      }}
-    }} else if (d.event === "error") {{
-      setStatus("Error: " + (d.error || "Unknown"), "err");
+      if (lastState) pushToFrame(Object.assign({{ command: "orca_state" }}, lastState));
+      else postOrca({{ command: "ready" }});
+    }} else if (d.event === "orca_cmd" && d.payload) {{
+      postOrca(d.payload);
+    }} else if ((d.event === "saved" || d.event === "set_saved") && Array.isArray(d.history)) {{
+      if (!lastState) lastState = {{}};
+      lastState.history = d.history;
+      pushToFrame({{ command: "orca_state", history: d.history }});
     }}
   }});
 
   if (window.orca && typeof window.orca.onMessage === "function") {{
     window.orca.onMessage((msg) => {{
       if (!msg) return;
-      if (msg.command === "status") {{
-        setStatus(msg.text || "", msg.kind || "");
-      }} else if (msg.command === "prepared") {{
+      if (msg.command === "prepared") {{
         clearTimeout(bootTimer);
-        if (msg.ok) {{
-          loadStudioFrame();
-        }} else {{
-          scheduleBootRetry(msg.error || "");
-        }}
+        if (msg.ok) loadStudioFrame();
+        else scheduleBootRetry(msg.error || "");
       }} else if (msg.command === "refreshed") {{
         if (msg.ok) {{
           frame.src = "http://127.0.0.1:{port}/?t=" + Date.now();
-          setStatus(T.updated, "ok");
+          setTimeout(() => pushToFrame({{ command: "orca_toast", text: T.updated, kind: "ok" }}), 600);
         }} else {{
-          setStatus(T.offlineFallback, "warn");
+          pushToFrame({{ command: "orca_toast", text: T.offlineFallback, kind: "err" }});
         }}
       }} else if (msg.command === "state") {{
-        if (typeof msg.auto_load === "boolean") {{
-          autoLoad = msg.auto_load;
-          btnAuto.className = autoLoad ? "active" : "";
-          btnAuto.textContent = autoLoad ? T.autoOn : T.autoOff;
-        }}
-        if (typeof msg.tour_seen === "boolean" && msg.tour_seen) {{
-          tourSeen = true;
-        }}
-        if (Array.isArray(msg.history)) renderHistory(msg.history);
+        lastState = msg;
+        pushToFrame(Object.assign({{ command: "orca_state" }}, msg));
+      }} else if (msg.command === "status") {{
+        pushToFrame({{ command: "orca_toast", text: msg.text || "", kind: msg.kind || "ok" }});
       }}
     }});
   }}
@@ -1503,7 +1106,6 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
 </script>
 </body>
 </html>"""
-
 
 CONFIG_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><style>
