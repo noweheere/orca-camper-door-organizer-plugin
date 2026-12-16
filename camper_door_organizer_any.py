@@ -6,18 +6,19 @@
 # name = "Camper Door Organizer Generator"
 # description = "Parametric 3D Camper Door Organizer (33 Modules, 12-deg Driver/Passenger Hooks, Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs straight onto the active build plate."
 # author = "noweheere"
-# version = "1.1.0"
+# version = "1.2.0"
 # ///
 """Camper Door Organizer Generator — Single-file OrcaSlicer Hub Pages plugin by n0w3 / noweheere.
 
-v1.1.0 Highlights:
-- Uses `orca.host.plugin.storage()` (with safe fallback) so offline cache & generated STLs survive
-  Orca Cloud Hub plugin updates.
-- Built-in History picker in the top bar to re-load any previously generated STL onto the plate.
-- Graceful offline fallback on manual Update (never replaces the working studio with an error page).
-- In-studio floating toast + 800 ms duplicate-click debounce.
-- Automatic DE/EN UI language detection for international Orca Hub users.
-- Strict HTTPS host allowlist (`n0w3-camper.pages.dev` only, verified across redirects).
+v1.2.0 Highlights:
+- Fixes blank/error screen after OrcaSlicer's initial permission prompts via automatic
+  `/api/prepare` readiness polling + smooth loading overlay (no manual F5 needed).
+- Dedicated orange "Set auf Druckplatte / Send Set to Plate" button in the top bar that
+  exports the complete configured set (hook + fit gauge + all modules), safely extracts all
+  STLs from the set ZIP, and loads them straight onto the active Prepare build plate in one click.
+- Interactive 4-step First-Start Quick Tour (DE/EN) with replayable "? Tour" button.
+- Upgrade-safe persistent storage via `orca.host.plugin.storage()`, History picker, graceful
+  offline fallback, in-studio toast + 800 ms debounce, and strict HTTPS host allowlist.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import ctypes
 import datetime
 import html
 import http.server
+import io
 import json
 import os
 import re
@@ -38,19 +40,22 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 import orca
 
 
 PLUGIN_TAG = "Camper Door Organizer Generator"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCAL_ASSETS_HTML = os.path.join(PLUGIN_DIR, "assets", "Camper-Studio.html")
 
 ALLOWED_HOSTS = frozenset({"n0w3-camper.pages.dev"})
 STUDIO_REMOTE_URL = "https://n0w3-camper.pages.dev/"
-MAX_HTML_BYTES = 25 * 1024 * 1024    # 25 MiB cap for studio bundle
-MAX_UPLOAD_BYTES = 120 * 1024 * 1024 # 120 MiB cap for generated STL/3MF
+MAX_HTML_BYTES = 25 * 1024 * 1024           # 25 MiB cap for studio bundle
+MAX_UPLOAD_BYTES = 120 * 1024 * 1024        # 120 MiB cap for generated STL/3MF/ZIP
+MAX_SET_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+MAX_SET_FILES = 50
 HISTORY_MAX = 30
 WM_COPYDATA = 0x004A
 
@@ -58,6 +63,7 @@ DEFAULT_CONFIG = {
     "auto_load_into_plate": True,
     "single_instance_handoff": True,
     "output_dir": "",
+    "tour_seen": False,
 }
 
 
@@ -297,13 +303,16 @@ class _COPYDATASTRUCT(ctypes.Structure):
     ]
 
 
-def _load_into_running_window(path: str) -> bool:
+def _load_into_running_window(paths: str | list[str]) -> bool:
     if not sys.platform.startswith("win"):
         return False
     hwnd = _win_main_window()
     if not hwnd:
         return False
-    payload = _escape_strings_cstyle([_host_executable() or "orca-slicer", path])
+    path_list = [paths] if isinstance(paths, str) else list(paths)
+    if not path_list:
+        return False
+    payload = _escape_strings_cstyle([_host_executable() or "orca-slicer", *path_list])
     buf = ctypes.create_unicode_buffer(payload)
     data = _COPYDATASTRUCT(
         1,
@@ -326,13 +335,19 @@ def _child_environment():
     return env, (owd if owd and os.path.isdir(owd) else None)
 
 
-def open_in_orca(path: str, root: str, single_instance: bool = True) -> str:
-    path = os.path.abspath(path)
-    if not _inside(root, path) or not os.path.isfile(path):
-        raise RuntimeError("Refused to open a file outside the plugin output folder.")
+def open_in_orca(paths: str | list[str], root: str, single_instance: bool = True) -> str:
+    raw_list = [paths] if isinstance(paths, str) else list(paths)
+    abs_list = []
+    for p in raw_list:
+        ap = os.path.abspath(p)
+        if not _inside(root, ap) or not os.path.isfile(ap):
+            raise RuntimeError("Refused to open a file outside the plugin output folder.")
+        abs_list.append(ap)
+    if not abs_list:
+        raise RuntimeError("No valid model files to load.")
     if single_instance:
         try:
-            if _load_into_running_window(path):
+            if _load_into_running_window(abs_list):
                 return "window"
         except Exception:
             pass
@@ -341,7 +356,7 @@ def open_in_orca(path: str, root: str, single_instance: bool = True) -> str:
         raise RuntimeError("Could not resolve OrcaSlicer executable.")
     flag = "--single-instance" if single_instance else "--no-single-instance"
     env, cwd = _child_environment()
-    subprocess.Popen([exe, flag, path], shell=False, close_fds=True, env=env, cwd=cwd)
+    subprocess.Popen([exe, flag, *abs_list], shell=False, close_fds=True, env=env, cwd=cwd)
     return exe
 
 
@@ -367,6 +382,7 @@ INJECTED_BRIDGE_SCRIPT = r"""
   const origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
   let lastExportKey = "";
   let lastExportTs = 0;
+  let forceLoadNextSet = false;
 
   URL.createObjectURL = function (obj) {
     const url = origCreateObjectURL(obj);
@@ -385,7 +401,7 @@ INJECTED_BRIDGE_SCRIPT = r"""
       el = document.createElement("div");
       el.id = "orca-bridge-toast";
       el.style.cssText =
-        "position:fixed;right:16px;bottom:16px;z-index:2147483647;max-width:380px;" +
+        "position:fixed;right:16px;bottom:16px;z-index:2147483647;max-width:400px;" +
         "padding:10px 14px;border-radius:10px;font:600 13px/1.35 system-ui,sans-serif;" +
         "box-shadow:0 10px 28px rgba(0,0,0,.45);transition:opacity .25s ease;pointer-events:none;";
       document.body.appendChild(el);
@@ -396,7 +412,7 @@ INJECTED_BRIDGE_SCRIPT = r"""
     el.textContent = text;
     el.style.opacity = "1";
     clearTimeout(el._timer);
-    el._timer = setTimeout(() => { el.style.opacity = "0"; }, 4200);
+    el._timer = setTimeout(() => { el.style.opacity = "0"; }, 4500);
   }
 
   function notifyParent(payload) {
@@ -404,6 +420,28 @@ INJECTED_BRIDGE_SCRIPT = r"""
       window.parent.postMessage(Object.assign({ source: "camper-studio-bridge" }, payload), "*");
     } catch (e) {}
   }
+
+  // Listen for commands from the Orca top bar (e.g. "Send Set to Prepare Plate")
+  window.addEventListener("message", function (ev) {
+    const d = ev.data || {};
+    if (d.target !== "camper-studio-bridge") return;
+    if (d.command === "trigger_set_export") {
+      const setBtn = document.getElementById("set");
+      if (setBtn && !setBtn.disabled) {
+        forceLoadNextSet = true;
+        setBtn.click();
+        return;
+      }
+      const expBtn = document.getElementById("export");
+      if (expBtn && !expBtn.disabled) {
+        expBtn.click();
+        return;
+      }
+      const msg = "Set cannot be exported yet (check module overlap or wait for 3D preview).";
+      showToast("✗ " + msg, true);
+      notifyParent({ event: "error", error: msg });
+    }
+  });
 
   const origAnchorClick = HTMLAnchorElement.prototype.click;
   HTMLAnchorElement.prototype.click = function () {
@@ -422,14 +460,24 @@ INJECTED_BRIDGE_SCRIPT = r"""
 
         const lower = filename.toLowerCase();
         const isModel = lower.endsWith(".stl") || lower.endsWith(".3mf") || lower.endsWith(".obj") || lower.endsWith(".step");
-        const endpoint = isModel
-          ? "/api/load_model?name=" + encodeURIComponent(filename)
-          : "/api/save_file?name=" + encodeURIComponent(filename);
+        const isZip = lower.endsWith(".zip");
+        const forceFlag = forceLoadNextSet ? "1" : "0";
+        forceLoadNextSet = false;
+
+        const endpoint = isZip
+          ? "/api/load_set?name=" + encodeURIComponent(filename) + "&force=" + forceFlag
+          : isModel
+            ? "/api/load_model?name=" + encodeURIComponent(filename)
+            : "/api/save_file?name=" + encodeURIComponent(filename);
 
         notifyParent({
           event: "progress",
           filename,
-          text: isModel ? ("Sending " + filename + " to OrcaSlicer...") : ("Saving " + filename + "...")
+          text: isZip
+            ? ("Extracting & sending set (" + filename + ") to Prepare plate...")
+            : isModel
+              ? ("Sending " + filename + " to OrcaSlicer...")
+              : ("Saving " + filename + "...")
         });
 
         fetch(endpoint, {
@@ -440,19 +488,36 @@ INJECTED_BRIDGE_SCRIPT = r"""
           .then(r => r.json())
           .then(res => {
             if (res && res.ok) {
-              const msg = isModel
-                ? (res.loaded ? ("✓ " + res.filename + " -> OrcaSlicer Build Plate!") : ("✓ Saved " + res.filename))
-                : ("✓ Saved " + res.filename);
-              showToast(msg, false);
-              notifyParent({
-                event: "saved",
-                filename: res.filename,
-                path: res.path,
-                loaded: !!res.loaded,
-                is_model: isModel,
-                size_kb: res.size_kb,
-                history: res.history || []
-              });
+              if (isZip) {
+                const cnt = res.count || 0;
+                const msg = res.loaded
+                  ? ("✓ Set (" + cnt + " STLs) -> OrcaSlicer Prepare Plate!")
+                  : ("✓ Set saved (" + cnt + " STLs)");
+                showToast(msg, false);
+                notifyParent({
+                  event: "set_saved",
+                  filename: res.filename,
+                  count: cnt,
+                  filenames: res.filenames || [],
+                  loaded: !!res.loaded,
+                  size_kb: res.size_kb,
+                  history: res.history || []
+                });
+              } else {
+                const msg = isModel
+                  ? (res.loaded ? ("✓ " + res.filename + " -> OrcaSlicer Prepare Plate!") : ("✓ Saved " + res.filename))
+                  : ("✓ Saved " + res.filename);
+                showToast(msg, false);
+                notifyParent({
+                  event: "saved",
+                  filename: res.filename,
+                  path: res.path,
+                  loaded: !!res.loaded,
+                  is_model: isModel,
+                  size_kb: res.size_kb,
+                  history: res.history || []
+                });
+              }
             } else {
               const err = (res && res.error) || "Export failed";
               showToast("✗ " + err, true);
@@ -521,6 +586,13 @@ class _LocalStudioServer:
                     if parsed.path == "/api/meta":
                         self._send_json(200, owner.meta_info())
                         return
+                    if parsed.path == "/api/prepare":
+                        try:
+                            owner.get_patched_html(force_refresh=False)
+                            self._send_json(200, {"ok": True, "meta": owner.meta_info()})
+                        except Exception as exc:
+                            self._send_json(200, {"ok": False, "error": str(exc)})
+                        return
                     force_refresh = (qs.get("refresh") or ["0"])[0] == "1"
                     if parsed.path in ("/", "/index.html", "/Camper-Studio.html"):
                         try:
@@ -528,10 +600,13 @@ class _LocalStudioServer:
                         except Exception as exc:
                             err_html = (
                                 "<html><body style='background:#14171c;color:#e5e7eb;font-family:sans-serif;padding:28px'>"
-                                "<h2>Camper Door Organizer could not be loaded</h2>"
-                                "<p>First launch requires an internet connection to fetch and cache "
+                                "<h2>Camper Door Organizer — Retrying...</h2>"
+                                "<p>Waiting for permissions / network to cache "
                                 "<code>https://n0w3-camper.pages.dev/</code>.</p>"
                                 f"<pre style='color:#f87171'>{html.escape(str(exc))}</pre>"
+                                "<button onclick='location.reload()' style='background:#ea580c;color:#fff;border:0;"
+                                "padding:8px 14px;border-radius:6px;cursor:pointer;font-weight:600'>Retry now</button>"
+                                "<script>setTimeout(()=>location.reload(), 2000);</script>"
                                 "</body></html>"
                             ).encode("utf-8")
                             self.send_response(502)
@@ -558,6 +633,95 @@ class _LocalStudioServer:
                             self._send_json(200, {"ok": True, "meta": owner.meta_info()})
                         except Exception as exc:
                             self._send_json(200, {"ok": False, "error": str(exc), "meta": owner.meta_info()})
+                        return
+                    if parsed.path == "/api/load_set":
+                        try:
+                            length = int(self.headers.get("Content-Length") or "0")
+                            if length <= 0 or length > MAX_UPLOAD_BYTES:
+                                self._send_json(400, {"ok": False, "error": f"Invalid set size: {length} bytes"})
+                                return
+                            qs = urllib.parse.parse_qs(parsed.query)
+                            raw_name = (qs.get("name") or ["n0w3-Camper.zip"])[0]
+                            force_load = (qs.get("force") or ["0"])[0] == "1"
+                            zip_fname = _sanitize_filename(raw_name)
+                            payload = self.rfile.read(length)
+
+                            cfg = owner.page_ref.current_config()
+                            root = _output_root(cfg)
+                            zip_dest = os.path.abspath(os.path.join(root, zip_fname))
+                            if not _inside(root, zip_dest):
+                                raise RuntimeError("Invalid destination path")
+                            with open(zip_dest + ".part", "wb") as f:
+                                f.write(payload)
+                            os.replace(zip_dest + ".part", zip_dest)
+
+                            ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                            set_dir = os.path.abspath(os.path.join(root, f"set_{ts_tag}"))
+                            if not _inside(root, set_dir):
+                                raise RuntimeError("Invalid set directory")
+                            os.makedirs(set_dir, exist_ok=True)
+
+                            extracted_paths = []
+                            extracted_names = []
+                            total_uncompressed = 0
+                            with zipfile.ZipFile(io.BytesIO(payload), "r") as zf:
+                                infos = zf.infolist()
+                                if len(infos) > MAX_SET_FILES:
+                                    raise RuntimeError(f"ZIP contains too many files ({len(infos)}).")
+                                for info in infos:
+                                    if info.is_dir():
+                                        continue
+                                    base = os.path.basename(info.filename.replace("\\", "/"))
+                                    if not base:
+                                        continue
+                                    low = base.lower()
+                                    if not low.endswith((".stl", ".3mf", ".obj", ".step")):
+                                        continue
+                                    safe_part = _sanitize_filename(base)
+                                    data = zf.read(info)
+                                    total_uncompressed += len(data)
+                                    if total_uncompressed > MAX_SET_UNCOMPRESSED_BYTES:
+                                        raise RuntimeError("Uncompressed set exceeds safety limit.")
+                                    part_dest = os.path.abspath(os.path.join(set_dir, safe_part))
+                                    if not _inside(root, part_dest):
+                                        raise RuntimeError("Invalid extracted path")
+                                    with open(part_dest + ".part", "wb") as pf:
+                                        pf.write(data)
+                                    os.replace(part_dest + ".part", part_dest)
+                                    extracted_paths.append(part_dest)
+                                    extracted_names.append(safe_part)
+
+                            if not extracted_paths:
+                                raise RuntimeError("No STL/3MF models found inside the exported set ZIP.")
+
+                            loaded = False
+                            if force_load or cfg.get("auto_load_into_plate", True):
+                                open_in_orca(
+                                    extracted_paths,
+                                    root,
+                                    single_instance=bool(cfg.get("single_instance_handoff", True)),
+                                )
+                                loaded = True
+
+                            hist = []
+                            for p_path, p_name in zip(extracted_paths, extracted_names):
+                                kb = round(os.path.getsize(p_path) / 1024.0, 1)
+                                hist = owner.page_ref.record_history(p_path, p_name, kb)
+
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "filename": zip_fname,
+                                    "count": len(extracted_paths),
+                                    "filenames": extracted_names,
+                                    "loaded": loaded,
+                                    "size_kb": round(len(payload) / 1024.0, 1),
+                                    "history": hist,
+                                },
+                            )
+                        except Exception as exc:
+                            self._send_json(500, {"ok": False, "error": str(exc)})
                         return
                     if parsed.path not in ("/api/load_model", "/api/save_file"):
                         self._send_json(404, {"ok": False, "error": "Not found"})
@@ -671,10 +835,11 @@ class _LocalStudioServer:
 
 
 # --------------------------------------------------------------------------- #
-# Compact Outer Tab UI (~6 KB, bilingual DE/EN, History selector, Update btn)
+# Compact Outer Tab UI (Auto-retry loader, Send Set to Plate CTA, Quick Tour)
 # --------------------------------------------------------------------------- #
 def _build_wrapper_html(port: int, cfg: dict) -> str:
     auto_on = "true" if cfg.get("auto_load_into_plate", True) else "false"
+    tour_seen = "true" if cfg.get("tour_seen", False) else "false"
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -687,10 +852,10 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
     display: flex; flex-direction: column;
   }}
   .orca-bar {{
-    height: 42px; min-height: 42px;
+    height: 44px; min-height: 44px;
     background: #1b2028; border-bottom: 1px solid #2b3340;
     display: flex; align-items: center; justify-content: space-between;
-    padding: 0 12px; gap: 10px; font-size: 12.5px;
+    padding: 0 12px; gap: 10px; font-size: 12.5px; position: relative; z-index: 30;
   }}
   .orca-left {{ display: flex; align-items: center; gap: 10px; min-width: 0; }}
   .badge {{
@@ -707,82 +872,332 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
   select, button {{
     background: #27303f; color: #e5e7eb; border: 1px solid #39465c;
     border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer;
+    transition: background .15s, box-shadow .15s;
   }}
-  select {{ max-width: 210px; }}
+  select {{ max-width: 190px; }}
   button:hover, select:hover {{ background: #334155; }}
+  button.primary {{
+    background: #ea580c; border-color: #f97316; color: #fff; font-weight: 700;
+    padding: 5px 11px;
+  }}
+  button.primary:hover {{ background: #c2410c; }}
   button.active {{ background: #0f766e; border-color: #14b8a6; color: #fff; }}
   button:disabled, select:disabled {{ opacity: 0.45; cursor: default; }}
-  iframe {{ flex: 1; width: 100%; border: 0; background: #0f1217; }}
+  .tour-focus {{
+    box-shadow: 0 0 0 2px #fbbf24, 0 0 16px rgba(251,191,36,.7) !important;
+    position: relative; z-index: 50;
+  }}
+  .stage {{ flex: 1; position: relative; width: 100%; overflow: hidden; }}
+  iframe {{ width: 100%; height: 100%; border: 0; background: #0f1217; display: block; }}
+  .overlay {{
+    position: absolute; inset: 0; z-index: 20;
+    background: rgba(15, 18, 23, 0.94);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; text-align: center; padding: 24px;
+  }}
+  .overlay.hidden {{ display: none; }}
+  .spinner {{
+    width: 34px; height: 34px; border-radius: 50%;
+    border: 3px solid #2b3340; border-top-color: #ea580c;
+    animation: spin 0.85s linear infinite;
+  }}
+  @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+  .tour-backdrop {{
+    position: fixed; inset: 0; z-index: 40;
+    background: rgba(10, 13, 18, 0.72);
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+  }}
+  .tour-backdrop.hidden {{ display: none; }}
+  .tour-card {{
+    width: 440px; max-width: 92vw; background: #1b2028;
+    border: 1px solid #39465c; border-radius: 14px;
+    padding: 20px 22px; box-shadow: 0 20px 50px rgba(0,0,0,.6);
+  }}
+  .tour-step-tag {{
+    display: inline-block; background: rgba(234,88,12,.18); color: #fb923c;
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; margin-bottom: 8px;
+  }}
+  .tour-card h3 {{ margin: 0 0 8px; font-size: 17px; color: #f8fafc; }}
+  .tour-card p {{ margin: 0 0 18px; font-size: 13.5px; line-height: 1.5; color: #cbd5e1; }}
+  .tour-footer {{ display: flex; align-items: center; justify-content: space-between; }}
+  .tour-dots {{ display: flex; gap: 6px; }}
+  .tour-dot {{ width: 8px; height: 8px; border-radius: 50%; background: #334155; }}
+  .tour-dot.on {{ background: #ea580c; }}
+  .tour-btns {{ display: flex; gap: 8px; }}
 </style>
 </head>
 <body>
   <div class="orca-bar">
     <div class="orca-left">
       <span class="badge">n0w3 • v{PLUGIN_VERSION}</span>
-      <span id="status" class="status">Ready — every STL export loads straight onto your OrcaSlicer build plate!</span>
+      <span id="status" class="status">Loading Camper Door Organizer Studio...</span>
     </div>
     <div class="orca-actions">
+      <button id="btn-send-set" class="primary" title="Export complete set and load onto Prepare build plate">Set to Prepare Plate</button>
       <select id="sel-history" disabled title="Previously generated STLs"><option value="">History (0)</option></select>
       <button id="btn-load-sel" disabled>Load</button>
       <button id="btn-auto" class="{'active' if auto_on == 'true' else ''}">Auto-Load: {'ON' if auto_on == 'true' else 'OFF'}</button>
       <button id="btn-refresh" title="Fetch latest update from n0w3-camper.pages.dev">Update</button>
       <button id="btn-folder" title="Open generated STL folder">Folder</button>
+      <button id="btn-tour" title="Quick Tour">? Tour</button>
     </div>
   </div>
-  <iframe id="studio-frame" src="http://127.0.0.1:{port}/" allow="clipboard-write"></iframe>
+  <div class="stage">
+    <iframe id="studio-frame" src="about:blank" allow="clipboard-write"></iframe>
+    <div id="boot-overlay" class="overlay">
+      <div class="spinner"></div>
+      <div id="boot-title" style="font-size:15px;font-weight:600;">Camper Door Organizer Studio</div>
+      <div id="boot-sub" style="font-size:12.5px;color:#94a3b8;max-width:420px;">Waiting for permissions & loading 3D Studio...</div>
+      <button id="btn-boot-retry" class="primary" style="display:none;margin-top:4px;">Retry</button>
+    </div>
+  </div>
+  <div id="tour-overlay" class="tour-backdrop hidden">
+    <div class="tour-card">
+      <div id="tour-tag" class="tour-step-tag">1 / 4</div>
+      <h3 id="tour-title"></h3>
+      <p id="tour-body"></p>
+      <div class="tour-footer">
+        <div id="tour-dots" class="tour-dots"></div>
+        <div class="tour-btns">
+          <button id="tour-skip">Skip</button>
+          <button id="tour-next" class="primary">Next</button>
+        </div>
+      </div>
+    </div>
+  </div>
 <script>
   const isDE = (navigator.language || "").toLowerCase().startsWith("de");
   const T = isDE ? {{
-    ready: "Bereit — jeder STL-Export landet direkt auf deinem OrcaSlicer-Druckbett!",
+    ready: "Bereit — klicke 'Set auf Druckplatte' oder exportiere einzelne STLs direkt ins Prepare-Tab!",
+    bootSub: "Warte auf Freigaben & lade 3D-Studio von n0w3-camper.pages.dev...",
+    bootRetry: (n) => "Warte auf Freigaben / Netzwerk... automatischer Versuch " + n,
+    bootFail: "Konnte Studio nicht laden. Bitte Internetverbindung prüfen und erneut versuchen.",
+    retryBtn: "Erneut versuchen",
+    sendSet: "Set auf Druckplatte",
+    sendingSet: "Exportiere komplettes Set & sende aufs Prepare-Druckbett...",
+    setLoaded: (cnt) => "✓ Komplettes Set (" + cnt + " STLs) direkt aufs Prepare-Druckbett geladen!",
+    setSaved: (cnt) => "✓ Set gespeichert (" + cnt + " STLs)",
     histEmpty: "Verlauf (0)",
-    histLabel: "Verlauf",
     load: "Laden",
     autoOn: "Auto-Load: AN",
     autoOff: "Auto-Load: AUS",
     update: "Update",
     folder: "Ordner",
+    tourBtn: "? Tour",
     updating: "Suche Update von n0w3-camper.pages.dev...",
     updated: "✓ Generator aktualisiert (n0w3-camper.pages.dev)!",
     offlineFallback: "Offline — bestehender Cache bleibt aktiv.",
-    loaded: (n, kb) => "✓ " + n + " (" + kb + " KB) direkt aufs Druckbett geladen!",
+    loaded: (n, kb) => "✓ " + n + " (" + kb + " KB) direkt aufs Prepare-Druckbett geladen!",
     saved: (n) => "✓ " + n + " gespeichert (Auto-Load AUS)",
-    savedFile: (n) => "✓ Datei gespeichert: " + n
+    savedFile: (n) => "✓ Datei gespeichert: " + n,
+    skip: "Überspringen",
+    next: "Weiter",
+    done: "Los geht's!",
+    tour: [
+      {{
+        title: "1. Fahrzeug & Türhaken einstellen",
+        body: "Wähle links im Studio dein Fahrzeug, Türseite, Weite und Tiefe. Tipp: Drucke zuerst die Passprobe, um die Maße an deiner Tür zu prüfen.",
+        focus: null
+      }},
+      {{
+        title: "2. Aus 33 Modulen dein Set bauen",
+        body: "Klicke im 3D-Studio auf + bei freien Schienenplätzen, um Becherhalter, Müllbox, Halterungen und Fächer frei zu kombinieren.",
+        focus: null
+      }},
+      {{
+        title: "3. Mit 1 Klick auf die Prepare-Druckplatte",
+        body: "Klicke oben auf den orangen Button 'Set auf Druckplatte' — das komplette Set (Haken, Passprobe & alle Module) wird automatisch entpackt und direkt im Prepare-Tab geladen!",
+        focus: "btn-send-set"
+      }},
+      {{
+        title: "4. Verlauf, Auto-Load & Updates",
+        body: "Über 'Verlauf' lädst du frühere Teile jederzeit wieder aufs Druckbett. Über 'Update' holst du dir neue Module direkt von n0w3-camper.pages.dev (funktioniert danach auch offline).",
+        focus: "sel-history"
+      }}
+    ]
   }} : {{
-    ready: "Ready — every STL export loads straight onto your OrcaSlicer build plate!",
+    ready: "Ready — click 'Set to Prepare Plate' or export any STL straight onto your Prepare plate!",
+    bootSub: "Waiting for permissions & loading 3D Studio from n0w3-camper.pages.dev...",
+    bootRetry: (n) => "Waiting for permissions / network... auto-retry " + n,
+    bootFail: "Could not load Studio. Please check your internet connection and retry.",
+    retryBtn: "Retry now",
+    sendSet: "Set to Prepare Plate",
+    sendingSet: "Exporting complete set & sending to Prepare build plate...",
+    setLoaded: (cnt) => "✓ Complete set (" + cnt + " STLs) loaded onto Prepare build plate!",
+    setSaved: (cnt) => "✓ Set saved (" + cnt + " STLs)",
     histEmpty: "History (0)",
-    histLabel: "History",
     load: "Load",
     autoOn: "Auto-Load: ON",
     autoOff: "Auto-Load: OFF",
     update: "Update",
     folder: "Folder",
+    tourBtn: "? Tour",
     updating: "Checking n0w3-camper.pages.dev for updates...",
     updated: "✓ Generator updated from n0w3-camper.pages.dev!",
     offlineFallback: "Offline — kept existing local cache.",
-    loaded: (n, kb) => "✓ Loaded " + n + " (" + kb + " KB) onto build plate!",
+    loaded: (n, kb) => "✓ Loaded " + n + " (" + kb + " KB) onto Prepare build plate!",
     saved: (n) => "✓ Saved " + n + " (Auto-Load OFF)",
-    savedFile: (n) => "✓ Saved file: " + n
+    savedFile: (n) => "✓ Saved file: " + n,
+    skip: "Skip",
+    next: "Next",
+    done: "Let's go!",
+    tour: [
+      {{
+        title: "1. Configure Vehicle & Door Hook",
+        body: "Pick your camper model, door side, gap and depth on the left. Tip: print the quick Fit Gauge first to verify your door dimensions.",
+        focus: null
+      }},
+      {{
+        title: "2. Combine 33+ Modular Add-ons",
+        body: "Click + on free rail slots in the 3D Studio to snap cup holders, trash bins, phone mounts and trays onto the 3 Y-rails.",
+        focus: null
+      }},
+      {{
+        title: "3. Send Entire Set to Prepare Plate",
+        body: "Hit the orange 'Set to Prepare Plate' button at the top — all STLs in your set (hook, fit gauge & modules) are extracted and dropped straight onto your Prepare build plate!",
+        focus: "btn-send-set"
+      }},
+      {{
+        title: "4. History, Auto-Load & Updates",
+        body: "Use 'History' to re-load previously generated parts anytime, and 'Update' to fetch new modules from n0w3-camper.pages.dev (works offline once cached).",
+        focus: "sel-history"
+      }}
+    ]
   }};
 
   let autoLoad = {auto_on};
+  let tourSeen = {tour_seen};
+  try {{
+    if (localStorage.getItem("n0w3_camper_tour_seen") === "1") tourSeen = true;
+  }} catch (e) {{}}
+
   const statusEl = document.getElementById("status");
+  const btnSendSet = document.getElementById("btn-send-set");
   const selHistory = document.getElementById("sel-history");
   const btnLoadSel = document.getElementById("btn-load-sel");
   const btnAuto = document.getElementById("btn-auto");
   const btnRefresh = document.getElementById("btn-refresh");
   const btnFolder = document.getElementById("btn-folder");
+  const btnTour = document.getElementById("btn-tour");
   const frame = document.getElementById("studio-frame");
+  const bootOverlay = document.getElementById("boot-overlay");
+  const bootSub = document.getElementById("boot-sub");
+  const btnBootRetry = document.getElementById("btn-boot-retry");
 
+  const tourOverlay = document.getElementById("tour-overlay");
+  const tourTag = document.getElementById("tour-tag");
+  const tourTitle = document.getElementById("tour-title");
+  const tourBody = document.getElementById("tour-body");
+  const tourDots = document.getElementById("tour-dots");
+  const tourSkip = document.getElementById("tour-skip");
+  const tourNext = document.getElementById("tour-next");
+
+  btnSendSet.textContent = T.sendSet;
   btnLoadSel.textContent = T.load;
   btnRefresh.textContent = T.update;
   btnFolder.textContent = T.folder;
-  statusEl.textContent = T.ready;
+  btnTour.textContent = T.tourBtn;
+  btnBootRetry.textContent = T.retryBtn;
+  bootSub.textContent = T.bootSub;
   btnAuto.textContent = autoLoad ? T.autoOn : T.autoOff;
+  tourSkip.textContent = T.skip;
 
   function setStatus(text, cls) {{
     statusEl.textContent = text;
     statusEl.className = "status" + (cls ? " " + cls : "");
   }}
+
+  function postOrca(obj) {{
+    try {{
+      if (window.orca && typeof window.orca.postMessage === "function") {{
+        window.orca.postMessage(obj);
+      }}
+    }} catch (e) {{}}
+  }}
+
+  // ---- Interactive 4-Step Quick Tour ----
+  let tourIdx = 0;
+  function clearTourFocus() {{
+    document.querySelectorAll(".tour-focus").forEach(el => el.classList.remove("tour-focus"));
+  }}
+  function renderTourStep() {{
+    clearTourFocus();
+    const step = T.tour[tourIdx];
+    tourTag.textContent = (tourIdx + 1) + " / " + T.tour.length;
+    tourTitle.textContent = step.title;
+    tourBody.textContent = step.body;
+    tourNext.textContent = (tourIdx === T.tour.length - 1) ? T.done : T.next;
+    tourDots.innerHTML = "";
+    T.tour.forEach((_, i) => {{
+      const d = document.createElement("span");
+      d.className = "tour-dot" + (i === tourIdx ? " on" : "");
+      tourDots.appendChild(d);
+    }});
+    if (step.focus) {{
+      const el = document.getElementById(step.focus);
+      if (el) el.classList.add("tour-focus");
+    }}
+  }}
+  function openTour() {{
+    tourIdx = 0;
+    renderTourStep();
+    tourOverlay.classList.remove("hidden");
+  }}
+  function closeTour() {{
+    clearTourFocus();
+    tourOverlay.classList.add("hidden");
+    tourSeen = true;
+    try {{ localStorage.setItem("n0w3_camper_tour_seen", "1"); }} catch (e) {{}}
+    postOrca({{ command: "set_tour_seen" }});
+  }}
+  tourSkip.addEventListener("click", closeTour);
+  tourNext.addEventListener("click", () => {{
+    if (tourIdx < T.tour.length - 1) {{
+      tourIdx++;
+      renderTourStep();
+    }} else {{
+      closeTour();
+    }}
+  }});
+  btnTour.addEventListener("click", openTour);
+
+  // ---- Auto-Retry Boot Loader (fixes blank/error screen after permission modals) ----
+  let bootAttempts = 0;
+  let studioLoaded = false;
+  function bootStudio() {{
+    bootAttempts++;
+    btnBootRetry.style.display = "none";
+    if (bootAttempts > 1) bootSub.textContent = T.bootRetry(bootAttempts);
+    fetch("http://127.0.0.1:{port}/api/prepare?t=" + Date.now())
+      .then(r => r.json())
+      .then(res => {{
+        if (res && res.ok) {{
+          frame.src = "http://127.0.0.1:{port}/?t=" + Date.now();
+          setTimeout(() => {{
+            if (!studioLoaded) {{
+              studioLoaded = true;
+              bootOverlay.classList.add("hidden");
+              setStatus(T.ready, "");
+              if (!tourSeen) openTour();
+            }}
+          }}, 2500);
+        }} else if (bootAttempts < 40) {{
+          setTimeout(bootStudio, 1200);
+        }} else {{
+          bootSub.textContent = T.bootFail + (res && res.error ? " (" + res.error + ")" : "");
+          btnBootRetry.style.display = "inline-block";
+        }}
+      }})
+      .catch(() => {{
+        if (bootAttempts < 40) {{
+          setTimeout(bootStudio, 1200);
+        }} else {{
+          bootSub.textContent = T.bootFail;
+          btnBootRetry.style.display = "inline-block";
+        }}
+      }});
+  }}
+  btnBootRetry.addEventListener("click", () => {{ bootAttempts = 0; bootStudio(); }});
 
   function renderHistory(items) {{
     selHistory.innerHTML = "";
@@ -805,13 +1220,14 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
     btnLoadSel.disabled = false;
   }}
 
-  function postOrca(obj) {{
+  btnSendSet.addEventListener("click", () => {{
+    setStatus(T.sendingSet, "");
     try {{
-      if (window.orca && typeof window.orca.postMessage === "function") {{
-        window.orca.postMessage(obj);
-      }}
-    }} catch (e) {{}}
-  }}
+      frame.contentWindow.postMessage({{ target: "camper-studio-bridge", command: "trigger_set_export" }}, "*");
+    }} catch (e) {{
+      setStatus("Error: " + String(e), "err");
+    }}
+  }});
 
   btnAuto.addEventListener("click", () => {{
     autoLoad = !autoLoad;
@@ -847,9 +1263,15 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
     const d = ev.data || {{}};
     if (d.source !== "camper-studio-bridge") return;
     if (d.event === "bridge_ready") {{
+      studioLoaded = true;
+      bootOverlay.classList.add("hidden");
       setStatus(T.ready, "");
+      if (!tourSeen) openTour();
     }} else if (d.event === "progress") {{
       setStatus(d.text || "Exporting...", "");
+    }} else if (d.event === "set_saved") {{
+      if (Array.isArray(d.history)) renderHistory(d.history);
+      setStatus(d.loaded ? T.setLoaded(d.count || 0) : T.setSaved(d.count || 0), "ok");
     }} else if (d.event === "saved") {{
       if (Array.isArray(d.history)) renderHistory(d.history);
       if (d.is_model) {{
@@ -873,11 +1295,15 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
           btnAuto.className = autoLoad ? "active" : "";
           btnAuto.textContent = autoLoad ? T.autoOn : T.autoOff;
         }}
+        if (typeof msg.tour_seen === "boolean" && msg.tour_seen) {{
+          tourSeen = true;
+        }}
         if (Array.isArray(msg.history)) renderHistory(msg.history);
       }}
     }});
   }}
   postOrca({{ command: "ready" }});
+  bootStudio();
 </script>
 </body>
 </html>"""
@@ -994,8 +1420,13 @@ class CamperDoorOrganizerPage(orca.pages.PagesPluginCapabilityBase):
                 self._post({
                     "command": "state",
                     "auto_load": bool(cfg.get("auto_load_into_plate", True)),
+                    "tour_seen": bool(cfg.get("tour_seen", False)),
                     "history": hist,
                 })
+            elif cmd == "set_tour_seen":
+                with self._lock:
+                    self._cfg["tour_seen"] = True
+                self._persist_cfg()
             elif cmd == "set_auto_load":
                 val = bool(msg.get("enabled", True))
                 with self._lock:
