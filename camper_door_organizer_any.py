@@ -6,7 +6,7 @@
 # name = "Camper Door Organizer Generator"
 # description = "Parametric 3D Camper Door Organizer (33 Modules, 12-deg Driver/Passenger Hooks, Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs straight onto the active build plate."
 # author = "noweheere"
-# version = "1.2.2"
+# version = "1.3.0"
 # ///
 """Camper Door Organizer Generator — Single-file OrcaSlicer Hub Pages plugin by n0w3 / noweheere.
 
@@ -40,13 +40,26 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 import zipfile
 
 import orca
 
 
 PLUGIN_TAG = "Camper Door Organizer Generator"
-PLUGIN_VERSION = "1.2.2"
+PLUGIN_VERSION = "1.3.0"
+ALLOWED_EXTERNAL_URLS = frozenset({
+    "https://makerworld.com/de/@n0w3",
+    "https://www.printables.com/@PierreNowotn_4027015/models",
+    "https://www.thingiverse.com/n0w3/designs",
+    "https://www.crealitycloud.com/de/user/@n0w3/model",
+    "https://thangs.com/designer/n0w3",
+    "https://cults3d.com/de/benutzer/n0w3",
+    "https://www.makeronline.com/en/model/33-in-1%20Modular%20Campervan%20Door%20Organizer%20Pack%20(3-Y-Rail,%20Ducato%2FJumper%2FBoxer)/862188.html",
+    "https://n0w3-camper.pages.dev",
+    "https://github.com/noweheere/orca-camper-door-organizer-plugin",
+    "https://cloud.orcaslicer.com/app/plugins/shared-plugins/3007fa3d-a9aa-4009-b229-4212c742b6d5",
+})
 FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
     '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
@@ -964,6 +977,32 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
   .tour-dot {{ width: 8px; height: 8px; border-radius: 50%; background: #334155; }}
   .tour-dot.on {{ background: #ea580c; }}
   .tour-btns {{ display: flex; gap: 8px; }}
+  .about-card {{
+    width: 560px; max-width: 94vw; max-height: 88vh; overflow-y: auto;
+    background: #1b2028; border: 1px solid #39465c; border-radius: 14px;
+    padding: 20px 22px; box-shadow: 0 22px 55px rgba(0,0,0,.65);
+  }}
+  .about-head {{ display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }}
+  .about-head h3 {{ margin: 0; font-size: 17px; color: #f8fafc; }}
+  .about-head .sub {{ font-size: 12px; color: #94a3b8; margin-top: 2px; }}
+  .about-pitch {{ font-size: 13px; color: #cbd5e1; line-height: 1.45; margin: 0 0 14px; }}
+  .profile-grid {{
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px;
+  }}
+  .profile-item {{
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: #14171c; border: 1px solid #2b3340; border-radius: 9px;
+    padding: 9px 11px; text-align: left; width: 100%; box-sizing: border-box;
+    transition: border-color .15s, background .15s, transform .1s;
+  }}
+  .profile-item:hover {{ border-color: #ea580c; background: #1e2430; transform: translateY(-1px); }}
+  .profile-item.wide {{ grid-column: span 2; }}
+  .p-name {{ font-weight: 700; font-size: 12.5px; color: #f8fafc; display: flex; align-items: center; gap: 6px; }}
+  .p-dot {{ width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }}
+  .p-sub {{ font-size: 11px; color: #94a3b8; margin-top: 2px; }}
+  .p-arrow {{ color: #fb923c; font-weight: 700; font-size: 13px; flex-shrink: 0; }}
+  .about-links {{ display: flex; flex-wrap: wrap; gap: 6px; padding-top: 10px; border-top: 1px solid #2b3340; }}
+  .about-foot {{ display: flex; justify-content: space-between; align-items: center; margin-top: 14px; }}
 </style>
 </head>
 <body>
@@ -981,6 +1020,7 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
       <button id="btn-refresh" title="Fetch latest update from n0w3-camper.pages.dev">Update</button>
       <button id="btn-folder" title="Open generated STL folder">Folder</button>
       <button id="btn-tour" title="Quick Tour">? Tour</button>
+      <button id="btn-about" title="About & Creator Profiles">About</button>
     </div>
   </div>
   <div class="stage">
@@ -1006,6 +1046,28 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
       </div>
     </div>
   </div>
+  <div id="about-overlay" class="tour-backdrop hidden">
+    <div class="about-card">
+      <div class="about-head">
+        <img src="{FAVICON_DATA_URI}" alt="Camper Organizer" width="40" height="40" style="border-radius:10px;flex-shrink:0;">
+        <div>
+          <h3>Camper Door Organizer Generator</h3>
+          <div class="sub">v{PLUGIN_VERSION} • by <strong>n0w3 / noweheere</strong> • MIT License</div>
+        </div>
+      </div>
+      <p id="about-pitch" class="about-pitch"></p>
+      <div id="profile-grid" class="profile-grid"></div>
+      <div class="about-links">
+        <button class="ext-link" data-url="https://n0w3-camper.pages.dev">🌐 n0w3-camper.pages.dev</button>
+        <button class="ext-link" data-url="https://github.com/noweheere/orca-camper-door-organizer-plugin">💻 GitHub Repo</button>
+        <button class="ext-link" data-url="https://cloud.orcaslicer.com/app/plugins/shared-plugins/3007fa3d-a9aa-4009-b229-4212c742b6d5">🐋 Orca Cloud Hub</button>
+      </div>
+      <div class="about-foot">
+        <span style="font-size:11.5px;color:#64748b;">Fiat Ducato • Jumper • Boxer • ProMaster • Movano</span>
+        <button id="about-close" class="primary">Close</button>
+      </div>
+    </div>
+  </div>
 <script>
   const isDE = (navigator.language || "").toLowerCase().startsWith("de");
   const T = isDE ? {{
@@ -1025,6 +1087,18 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
     update: "Update",
     folder: "Ordner",
     tourBtn: "? Tour",
+    aboutBtn: "Über",
+    aboutClose: "Schließen",
+    aboutPitch: "Gefällt dir der Camper Door Organizer Generator? Folge mir auf allen 7 3D-Druck-Plattformen für mehr Camper-Mods, 12°-Becherhalter, 33-in-1-Module & fertige Druckprofile!",
+    profiles: [
+      {{ name: "MakerWorld", sub: "@n0w3 • inkl. Parametric Model Maker #3834520", color: "#22c55e", url: "https://makerworld.com/de/@n0w3" }},
+      {{ name: "Printables", sub: "@PierreNowotn_4027015 • alle STLs & 12°-Version", color: "#f97316", url: "https://www.printables.com/@PierreNowotn_4027015/models" }},
+      {{ name: "Thingiverse", sub: "n0w3 • kostenlose Open-Source-Designs", color: "#3b82f6", url: "https://www.thingiverse.com/n0w3/designs" }},
+      {{ name: "Creality Cloud", sub: "@n0w3 • inkl. K2, K1C & Hi Druckprofile", color: "#38bdf8", url: "https://www.crealitycloud.com/de/user/@n0w3/model" }},
+      {{ name: "Thangs", sub: "n0w3 • 3D-Modelle & interaktive Vorschau", color: "#a855f7", url: "https://thangs.com/designer/n0w3" }},
+      {{ name: "Cults3D", sub: "n0w3 • komplette Camper-Organizer-Packs", color: "#ec4899", url: "https://cults3d.com/de/benutzer/n0w3" }},
+      {{ name: "Anycubic Makeronline", sub: "@n0w3_5288177 • 33-in-1 Modular Door System", color: "#06b6d4", url: "https://www.makeronline.com/en/model/33-in-1%20Modular%20Campervan%20Door%20Organizer%20Pack%20(3-Y-Rail,%20Ducato%2FJumper%2FBoxer)/862188.html", wide: true }}
+    ],
     updating: "Suche Update von n0w3-camper.pages.dev...",
     updated: "✓ Generator aktualisiert (n0w3-camper.pages.dev)!",
     offlineFallback: "Offline — bestehender Cache bleibt aktiv.",
@@ -1073,6 +1147,18 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
     update: "Update",
     folder: "Folder",
     tourBtn: "? Tour",
+    aboutBtn: "About",
+    aboutClose: "Close",
+    aboutPitch: "Enjoying the Camper Door Organizer Generator? Follow me across all 7 3D-printing platforms for more campervan mods, 12° level holders, 33-in-1 modules & ready-to-print profiles!",
+    profiles: [
+      {{ name: "MakerWorld", sub: "@n0w3 • incl. Parametric Model Maker #3834520", color: "#22c55e", url: "https://makerworld.com/de/@n0w3" }},
+      {{ name: "Printables", sub: "@PierreNowotn_4027015 • all STLs & 12° mounts", color: "#f97316", url: "https://www.printables.com/@PierreNowotn_4027015/models" }},
+      {{ name: "Thingiverse", sub: "n0w3 • free open-source designs", color: "#3b82f6", url: "https://www.thingiverse.com/n0w3/designs" }},
+      {{ name: "Creality Cloud", sub: "@n0w3 • incl. K2, K1C & Hi print profiles", color: "#38bdf8", url: "https://www.crealitycloud.com/de/user/@n0w3/model" }},
+      {{ name: "Thangs", sub: "n0w3 • 3D models & interactive preview", color: "#a855f7", url: "https://thangs.com/designer/n0w3" }},
+      {{ name: "Cults3D", sub: "n0w3 • complete camper organizer packs", color: "#ec4899", url: "https://cults3d.com/de/benutzer/n0w3" }},
+      {{ name: "Anycubic Makeronline", sub: "@n0w3_5288177 • 33-in-1 Modular Door System", color: "#06b6d4", url: "https://www.makeronline.com/en/model/33-in-1%20Modular%20Campervan%20Door%20Organizer%20Pack%20(3-Y-Rail,%20Ducato%2FJumper%2FBoxer)/862188.html", wide: true }}
+    ],
     updating: "Checking n0w3-camper.pages.dev for updates...",
     updated: "✓ Generator updated from n0w3-camper.pages.dev!",
     offlineFallback: "Offline — kept existing local cache.",
@@ -1120,6 +1206,11 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
   const btnRefresh = document.getElementById("btn-refresh");
   const btnFolder = document.getElementById("btn-folder");
   const btnTour = document.getElementById("btn-tour");
+  const btnAbout = document.getElementById("btn-about");
+  const aboutOverlay = document.getElementById("about-overlay");
+  const aboutPitch = document.getElementById("about-pitch");
+  const profileGrid = document.getElementById("profile-grid");
+  const aboutClose = document.getElementById("about-close");
   const frame = document.getElementById("studio-frame");
   const bootOverlay = document.getElementById("boot-overlay");
   const bootSub = document.getElementById("boot-sub");
@@ -1138,6 +1229,9 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
   btnRefresh.textContent = T.update;
   btnFolder.textContent = T.folder;
   btnTour.textContent = T.tourBtn;
+  btnAbout.textContent = T.aboutBtn;
+  aboutClose.textContent = T.aboutClose;
+  aboutPitch.textContent = T.aboutPitch;
   btnBootRetry.textContent = T.retryBtn;
   bootSub.textContent = T.bootSub;
   btnAuto.textContent = autoLoad ? T.autoOn : T.autoOff;
@@ -1201,6 +1295,35 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
     }}
   }});
   btnTour.addEventListener("click", openTour);
+
+  // ---- About Popup (All 7 Creator Profiles) ----
+  function openExternalUrl(url) {{
+    if (window.orca && typeof window.orca.postMessage === "function") {{
+      postOrca({{ command: "open_external", url: url }});
+    }} else {{
+      window.open(url, "_blank", "noopener");
+    }}
+  }}
+  T.profiles.forEach(p => {{
+    const b = document.createElement("button");
+    b.className = "profile-item" + (p.wide ? " wide" : "");
+    b.innerHTML =
+      '<div><div class="p-name"><span class="p-dot" style="background:' + p.color + '"></span>' + p.name + '</div>' +
+      '<div class="p-sub">' + p.sub + '</div></div><span class="p-arrow">↗</span>';
+    b.addEventListener("click", () => openExternalUrl(p.url));
+    profileGrid.appendChild(b);
+  }});
+  document.querySelectorAll(".ext-link").forEach(el => {{
+    el.addEventListener("click", () => openExternalUrl(el.getAttribute("data-url")));
+  }});
+  btnAbout.addEventListener("click", () => aboutOverlay.classList.remove("hidden"));
+  aboutClose.addEventListener("click", () => aboutOverlay.classList.add("hidden"));
+  aboutOverlay.addEventListener("click", (ev) => {{
+    if (ev.target === aboutOverlay) aboutOverlay.classList.add("hidden");
+  }});
+  document.addEventListener("keydown", (ev) => {{
+    if (ev.key === "Escape") aboutOverlay.classList.add("hidden");
+  }});
 
   // ---- Auto-Retry Boot Loader via native Orca IPC (zero CORS / PNA issues!) ----
   let bootAttempts = 0;
@@ -1534,6 +1657,13 @@ class CamperDoorOrganizerPage(orca.pages.PagesPluginCapabilityBase):
             elif cmd == "open_folder":
                 reveal_folder(_output_root(self.current_config()))
                 self._post({"command": "status", "text": "Opened output folder.", "kind": "ok"})
+            elif cmd == "open_external":
+                url = str(msg.get("url") or "").strip()
+                if url not in ALLOWED_EXTERNAL_URLS:
+                    self._post({"command": "status", "text": "Blocked external URL.", "kind": "err"})
+                    return
+                webbrowser.open(url, new=2)
+                self._post({"command": "status", "text": f"Opened {url}", "kind": "ok"})
             elif cmd == "get_settings":
                 self._post({"command": "settings", "settings": self.current_config()})
             elif cmd == "save_settings":
