@@ -6,7 +6,7 @@
 # name = "Camper Door Organizer Generator"
 # description = "Parametric 3D Camper Door Organizer (33 Modules, 12-deg Driver/Passenger Hooks, Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs straight onto the active build plate."
 # author = "noweheere"
-# version = "1.2.0"
+# version = "1.2.1"
 # ///
 """Camper Door Organizer Generator — Single-file OrcaSlicer Hub Pages plugin by n0w3 / noweheere.
 
@@ -46,7 +46,24 @@ import orca
 
 
 PLUGIN_TAG = "Camper Door Organizer Generator"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
+FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0%" stop-color="#1e2430"/><stop offset="100%" stop-color="#0f1217"/>'
+    '</linearGradient><linearGradient id="ac" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0%" stop-color="#fb923c"/><stop offset="100%" stop-color="#ea580c"/>'
+    '</linearGradient></defs>'
+    '<rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="url(#ac)" stroke-width="3"/>'
+    '<polygon points="48,11 54,14.5 54,21.5 48,25 42,21.5 42,14.5" fill="none" stroke="#14b8a6" stroke-width="2" opacity="0.85"/>'
+    '<path d="M12 42V27c0-3.3 2.7-6 6-6h18c2.6 0 4.9 1.6 5.7 4l3.6 7.5c.4.8.7 1.7.7 2.6V42c0 1.7-1.3 3-3 3h-2.2a5.5 5.5 0 0 0-10.6 0H26.8a5.5 5.5 0 0 0-10.6 0H15c-1.7 0-3-1.3-3-3z" fill="url(#ac)"/>'
+    '<path d="M29 24.5h6.5c1.3 0 2.5.8 3 2l2.2 4.5H29v-6.5z" fill="#0f1217"/>'
+    '<rect x="16" y="24.5" width="10" height="6.5" rx="1.8" fill="#0f1217"/>'
+    '<circle cx="21.5" cy="45.5" r="4.2" fill="#0f1217" stroke="#f8fafc" stroke-width="2.2"/>'
+    '<circle cx="44.5" cy="45.5" r="4.2" fill="#0f1217" stroke="#f8fafc" stroke-width="2.2"/>'
+    '</svg>'
+)
+FAVICON_DATA_URI = "data:image/svg+xml;utf8," + urllib.parse.quote(FAVICON_SVG)
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCAL_ASSETS_HTML = os.path.join(PLUGIN_DIR, "assets", "Camper-Studio.html")
 
@@ -583,6 +600,15 @@ class _LocalStudioServer:
                 def do_GET(self):
                     parsed = urllib.parse.urlparse(self.path)
                     qs = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path in ("/favicon.ico", "/favicon.svg"):
+                        raw_svg = FAVICON_SVG.encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                        self.send_header("Content-Length", str(len(raw_svg)))
+                        self.send_header("Cache-Control", "public, max-age=86400")
+                        self.end_headers()
+                        self.wfile.write(raw_svg)
+                        return
                     if parsed.path == "/api/meta":
                         self._send_json(200, owner.meta_info())
                         return
@@ -844,6 +870,7 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<link rel="icon" type="image/svg+xml" href="{FAVICON_DATA_URI}">
 <style>
   html, body {{
     margin: 0; padding: 0; width: 100%; height: 100%;
@@ -929,6 +956,7 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
 <body>
   <div class="orca-bar">
     <div class="orca-left">
+      <img src="{FAVICON_DATA_URI}" alt="Camper Organizer" width="24" height="24" style="border-radius:6px;flex-shrink:0;">
       <span class="badge">n0w3 • v{PLUGIN_VERSION}</span>
       <span id="status" class="status">Loading Camper Door Organizer Studio...</span>
     </div>
