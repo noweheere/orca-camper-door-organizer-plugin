@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+cache/
+generated/
+assets/
+history.json
+.DS_Store
+Thumbs.db
