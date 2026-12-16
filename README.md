@@ -4,10 +4,12 @@ Native **OrcaSlicer / OrcaMCP 2.5+ Python Pages Plugin** that embeds the interac
 
 > **Orca Cloud Plugin Hub:** [Camper Door Organizer Generator](https://cloud.orcaslicer.com/app/plugins/shared-plugins/3007fa3d-a9aa-4009-b229-4212c742b6d5)
 
-## Features (v1.1.0)
+## Features (v1.2.0)
 
 - **33 Modular Camper Add-ons + Fit Gauges:** Design custom hooks, 12° angled driver/passenger mounts, cup holders, trash bins, trays, and organizer modules for Fiat Ducato / Citroën Jumper / Peugeot Boxer / Opel Movano (X250 / X290) and compatible camper doors.
-- **One-Click Build Plate Handoff:** Intercepts STL exports from the embedded 3D Studio, saves them atomically, and loads them straight onto the running OrcaSlicer / OrcaMCP build plate (Windows `WM_COPYDATA` single-instance handoff — no second window, no dialogs).
+- **One-Click "Set to Prepare Plate" Button:** Prominent orange CTA in the top bar exports your entire configured set (hook + fit gauge + all selected modules), safely extracts every STL from the set ZIP, and drops all parts straight onto your active **Prepare** build plate in a single click.
+- **Interactive First-Start Quick Tour (DE/EN):** 4-step guided walkthrough on first launch (plus a `? Tour` button to replay anytime).
+- **Zero-F5 Permission Auto-Retry Loader:** Smoothly waits for OrcaSlicer's initial permission prompts and automatically loads the 3D Studio as soon as permissions are granted — no blank screen, no manual F5 needed.
 - **Zero External Dependencies (`dependencies = []`):** Pure Python stdlib single-file PEP 723 plugin — activates instantly without `uv pip install`.
 - **Upgrade-Safe Persistent Storage:** Uses `orca.host.plugin.storage()` so offline cache, generated `.stl` files, and `history.json` survive Orca Cloud Hub updates.
 - **Built-in History Picker:** Quickly re-load any previously generated STL onto the plate from the top bar.
@@ -36,6 +38,11 @@ Copy `camper_door_organizer_any.py` as the **sole `.py` file** inside a dedicate
 - Atomic file writes and path-traversal guards on all exported `.stl` / `.3mf` filenames.
 
 ## Changelog
+
+### v1.2.0
+- Fixed blank/error screen after OrcaSlicer's initial permission dialogs via `/api/prepare` readiness polling + smooth auto-retry loading overlay (no manual F5 required).
+- Added prominent orange **"Set auf Druckplatte / Send Set to Plate"** button (`POST /api/load_set`) that exports the full configured set ZIP, safely extracts all STLs, and loads the entire set directly onto the active **Prepare** build plate in one click.
+- Added interactive 4-step **First-Start Quick Tour** (DE/EN) with replayable `? Tour` button.
 
 ### v1.1.0
 - Added upgrade-safe persistent storage via `orca.host.plugin.storage()`.
