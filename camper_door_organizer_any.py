@@ -6,7 +6,7 @@
 # name = "Camper Door Organizer Generator"
 # description = "Parametric 3D Camper Door Organizer (33 Modules, 12-deg Driver/Passenger Hooks, Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs straight onto the active build plate."
 # author = "noweheere"
-# version = "1.2.1"
+# version = "1.2.2"
 # ///
 """Camper Door Organizer Generator — Single-file OrcaSlicer Hub Pages plugin by n0w3 / noweheere.
 
@@ -46,7 +46,7 @@ import orca
 
 
 PLUGIN_TAG = "Camper Door Organizer Generator"
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.2.2"
 FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
     '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
@@ -588,9 +588,22 @@ class _LocalStudioServer:
                 def log_message(self, fmt, *args):
                     pass
 
+                def _send_cors_headers(self):
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
+
+                def do_OPTIONS(self):
+                    self.send_response(204)
+                    self._send_cors_headers()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
                 def _send_json(self, status: int, obj: dict):
                     raw = json.dumps(obj).encode("utf-8")
                     self.send_response(status)
+                    self._send_cors_headers()
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Content-Length", str(len(raw)))
                     self.send_header("Cache-Control", "no-store")
@@ -1189,41 +1202,55 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
   }});
   btnTour.addEventListener("click", openTour);
 
-  // ---- Auto-Retry Boot Loader (fixes blank/error screen after permission modals) ----
+  // ---- Auto-Retry Boot Loader via native Orca IPC (zero CORS / PNA issues!) ----
   let bootAttempts = 0;
   let studioLoaded = false;
+  let bootTimer = null;
+
+  function loadStudioFrame() {{
+    frame.src = "http://127.0.0.1:{port}/?t=" + Date.now();
+    setTimeout(() => {{
+      if (!studioLoaded) {{
+        studioLoaded = true;
+        bootOverlay.classList.add("hidden");
+        setStatus(T.ready, "");
+        if (!tourSeen) openTour();
+      }}
+    }}, 2500);
+  }}
+
+  function scheduleBootRetry(errText) {{
+    if (studioLoaded) return;
+    if (bootAttempts < 40) {{
+      clearTimeout(bootTimer);
+      bootTimer = setTimeout(bootStudio, 1200);
+    }} else {{
+      bootSub.textContent = T.bootFail + (errText ? " (" + errText + ")" : "");
+      btnBootRetry.style.display = "inline-block";
+    }}
+  }}
+
   function bootStudio() {{
+    if (studioLoaded) return;
     bootAttempts++;
     btnBootRetry.style.display = "none";
     if (bootAttempts > 1) bootSub.textContent = T.bootRetry(bootAttempts);
-    fetch("http://127.0.0.1:{port}/api/prepare?t=" + Date.now())
-      .then(r => r.json())
-      .then(res => {{
-        if (res && res.ok) {{
-          frame.src = "http://127.0.0.1:{port}/?t=" + Date.now();
-          setTimeout(() => {{
-            if (!studioLoaded) {{
-              studioLoaded = true;
-              bootOverlay.classList.add("hidden");
-              setStatus(T.ready, "");
-              if (!tourSeen) openTour();
-            }}
-          }}, 2500);
-        }} else if (bootAttempts < 40) {{
-          setTimeout(bootStudio, 1200);
-        }} else {{
-          bootSub.textContent = T.bootFail + (res && res.error ? " (" + res.error + ")" : "");
-          btnBootRetry.style.display = "inline-block";
-        }}
-      }})
-      .catch(() => {{
-        if (bootAttempts < 40) {{
-          setTimeout(bootStudio, 1200);
-        }} else {{
-          bootSub.textContent = T.bootFail;
-          btnBootRetry.style.display = "inline-block";
-        }}
-      }});
+    if (window.orca && typeof window.orca.postMessage === "function") {{
+      postOrca({{ command: "prepare" }});
+      // Safety watchdog in case host IPC drops a message during modal permission dialogs
+      clearTimeout(bootTimer);
+      bootTimer = setTimeout(() => {{
+        if (!studioLoaded) scheduleBootRetry("");
+      }}, 8000);
+    }} else {{
+      fetch("http://127.0.0.1:{port}/api/prepare?t=" + Date.now())
+        .then(r => r.json())
+        .then(res => {{
+          if (res && res.ok) loadStudioFrame();
+          else scheduleBootRetry(res && res.error ? res.error : "");
+        }})
+        .catch(() => scheduleBootRetry(""));
+    }}
   }}
   btnBootRetry.addEventListener("click", () => {{ bootAttempts = 0; bootStudio(); }});
 
@@ -1272,6 +1299,10 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
 
   btnRefresh.addEventListener("click", () => {{
     setStatus(T.updating, "");
+    if (window.orca && typeof window.orca.postMessage === "function") {{
+      postOrca({{ command: "refresh" }});
+      return;
+    }}
     fetch("http://127.0.0.1:{port}/api/refresh", {{ method: "POST" }})
       .then(r => r.json())
       .then(res => {{
@@ -1317,6 +1348,20 @@ def _build_wrapper_html(port: int, cfg: dict) -> str:
       if (!msg) return;
       if (msg.command === "status") {{
         setStatus(msg.text || "", msg.kind || "");
+      }} else if (msg.command === "prepared") {{
+        clearTimeout(bootTimer);
+        if (msg.ok) {{
+          loadStudioFrame();
+        }} else {{
+          scheduleBootRetry(msg.error || "");
+        }}
+      }} else if (msg.command === "refreshed") {{
+        if (msg.ok) {{
+          frame.src = "http://127.0.0.1:{port}/?t=" + Date.now();
+          setStatus(T.updated, "ok");
+        }} else {{
+          setStatus(T.offlineFallback, "warn");
+        }}
       }} else if (msg.command === "state") {{
         if (typeof msg.auto_load === "boolean") {{
           autoLoad = msg.auto_load;
@@ -1455,6 +1500,22 @@ class CamperDoorOrganizerPage(orca.pages.PagesPluginCapabilityBase):
                 with self._lock:
                     self._cfg["tour_seen"] = True
                 self._persist_cfg()
+            elif cmd == "prepare":
+                def _do_prepare():
+                    try:
+                        self._server.get_patched_html(force_refresh=False)
+                        self._post({"command": "prepared", "ok": True, "meta": self._server.meta_info()})
+                    except Exception as exc:
+                        self._post({"command": "prepared", "ok": False, "error": str(exc)})
+                threading.Thread(target=_do_prepare, name="CamperPrepare", daemon=True).start()
+            elif cmd == "refresh":
+                def _do_refresh():
+                    try:
+                        self._server.get_patched_html(force_refresh=True)
+                        self._post({"command": "refreshed", "ok": True, "meta": self._server.meta_info()})
+                    except Exception as exc:
+                        self._post({"command": "refreshed", "ok": False, "error": str(exc), "meta": self._server.meta_info()})
+                threading.Thread(target=_do_refresh, name="CamperRefresh", daemon=True).start()
             elif cmd == "set_auto_load":
                 val = bool(msg.get("enabled", True))
                 with self._lock:
