@@ -6,7 +6,7 @@
 # name = "Camper Studio"
 # description = "Parametric 3D Camper Studio (37 Modules, 12-deg & 0-deg Door Hooks, Embossed Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs & sets straight onto your Prepare build plate."
 # author = "noweheere"
-# version = "2.2.0"
+# version = "2.2.1"
 # ///
 """Camper Door Organizer Generator — Single-file OrcaSlicer Hub Pages plugin by n0w3 / noweheere.
 
@@ -48,7 +48,7 @@ import orca
 
 
 PLUGIN_TAG = "Camper Studio"
-PLUGIN_VERSION = "2.2.0"
+PLUGIN_VERSION = "2.2.1"
 ALLOWED_EXTERNAL_URLS = frozenset({
     "https://makerworld.com/de/@n0w3",
     "https://www.printables.com/@PierreNowotn_4027015/models",
@@ -1227,7 +1227,17 @@ class CamperDoorOrganizerPage(orca.pages.PagesPluginCapabilityBase):
         return "Camper Studio"
 
     def get_icon(self):
-        return "topbar_store"
+        try:
+            icon_path = os.path.join(_storage_root(), "camper_studio_icon.svg")
+            raw = FAVICON_SVG.encode("utf-8")
+            if not os.path.isfile(icon_path) or open(icon_path, "rb").read() != raw:
+                part = icon_path + ".part"
+                with open(part, "wb") as f:
+                    f.write(raw)
+                os.replace(part, icon_path)
+            return icon_path
+        except Exception:
+            return "topbar_store"
 
     def get_default_config(self):
         return dict(DEFAULT_CONFIG)
