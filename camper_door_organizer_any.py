@@ -6,7 +6,7 @@
 # name = "Camper Studio"
 # description = "Parametric 3D Camper Studio (37 Modules, 12-deg & 0-deg Door Hooks, Embossed Fit Gauges & Custom Generator) inside OrcaSlicer — sends generated STLs & sets straight onto your Prepare build plate."
 # author = "noweheere"
-# version = "2.2.1"
+# version = "2.3.0"
 # ///
 """Camper Door Organizer Generator — Single-file OrcaSlicer Hub Pages plugin by n0w3 / noweheere.
 
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import glob
 import hashlib
 import html
 import http.server
@@ -32,6 +33,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socketserver
 import ssl
 import subprocess
@@ -48,7 +50,7 @@ import orca
 
 
 PLUGIN_TAG = "Camper Studio"
-PLUGIN_VERSION = "2.2.1"
+PLUGIN_VERSION = "2.3.0"
 ALLOWED_EXTERNAL_URLS = frozenset({
     "https://makerworld.com/de/@n0w3",
     "https://www.printables.com/@PierreNowotn_4027015/models",
@@ -440,6 +442,139 @@ def open_in_orca(paths: str | list[str], root: str, single_instance: bool = True
     return exe
 
 
+# Fixed allowlist of desktop slicers + CAD apps (never accepts arbitrary paths from JS)
+DESKTOP_APP_SPECS = (
+    ("orca", "OrcaSlicer / OrcaMCP", (), (), ()),
+    (
+        "creality",
+        "Creality Print",
+        (
+            r"C:\Program Files\Creality\Creality Print*\CrealityPrint.exe",
+            r"C:\Program Files\Creality Print*\CrealityPrint.exe",
+            r"%LOCALAPPDATA%\Programs\Creality*\CrealityPrint.exe",
+        ),
+        ("/Applications/Creality Print*.app",),
+        ("creality-print", "CrealityPrint"),
+    ),
+    (
+        "bambu",
+        "Bambu Studio",
+        (
+            r"C:\Program Files\Bambu Studio\bambu-studio.exe",
+            r"%LOCALAPPDATA%\Programs\Bambu Studio\bambu-studio.exe",
+        ),
+        ("/Applications/BambuStudio.app",),
+        ("bambu-studio",),
+    ),
+    (
+        "anycubic",
+        "Anycubic Slicer Next",
+        (
+            r"C:\Program Files\AnycubicSlicerNext\AnycubicSlicerNext.exe",
+            r"C:\Program Files\Anycubic*\AnycubicSlicer*.exe",
+            r"%LOCALAPPDATA%\Programs\Anycubic*\AnycubicSlicer*.exe",
+        ),
+        ("/Applications/AnycubicSlicerNext.app",),
+        ("anycubic-slicer-next", "AnycubicSlicerNext"),
+    ),
+    (
+        "prusa",
+        "PrusaSlicer",
+        (
+            r"C:\Program Files\Prusa3D\PrusaSlicer\prusa-slicer.exe",
+            r"C:\Program Files\PrusaSlicer\prusa-slicer.exe",
+        ),
+        ("/Applications/Original Prusa Drivers/PrusaSlicer.app", "/Applications/PrusaSlicer.app"),
+        ("prusa-slicer",),
+    ),
+    (
+        "solidcraft",
+        "SolidCraft",
+        (
+            r"C:\Program Files\SolidCraft\solidcraft.exe",
+            r"%LOCALAPPDATA%\Programs\SolidCraft\solidcraft.exe",
+            r"%LOCALAPPDATA%\SolidCraft\solidcraft.exe",
+        ),
+        ("/Applications/SolidCraft.app",),
+        ("solidcraft",),
+    ),
+)
+
+
+def _find_app_executable(win_globs: tuple, mac_globs: tuple, linux_bins: tuple) -> str:
+    if sys.platform.startswith("win"):
+        for pattern in win_globs:
+            expanded = os.path.expandvars(pattern)
+            matches = sorted(glob.glob(expanded), reverse=True)
+            for m in matches:
+                if os.path.isfile(m):
+                    return m
+    elif sys.platform == "darwin":
+        for pattern in mac_globs:
+            matches = sorted(glob.glob(os.path.expanduser(pattern)), reverse=True)
+            for m in matches:
+                if os.path.exists(m):
+                    return m
+    else:
+        for cmd in linux_bins:
+            found = shutil.which(cmd)
+            if found:
+                return found
+    return ""
+
+
+def detect_desktop_apps() -> list[dict]:
+    out = []
+    for app_id, name, win_globs, mac_globs, linux_bins in DESKTOP_APP_SPECS:
+        if app_id == "orca":
+            out.append({"id": app_id, "name": name, "installed": True, "exe": _host_executable()})
+        else:
+            exe = _find_app_executable(win_globs, mac_globs, linux_bins)
+            out.append({"id": app_id, "name": name, "installed": bool(exe), "exe": exe})
+    return out
+
+
+def desktop_apps_public() -> list[dict]:
+    return [{"id": a["id"], "name": a["name"], "installed": bool(a["installed"])} for a in detect_desktop_apps()]
+
+
+def open_in_desktop_app(
+    app_id: str,
+    paths: str | list[str],
+    root: str,
+    single_instance: bool = True,
+) -> tuple[str, str]:
+    app_key = (app_id or "orca").strip().lower()
+    apps_by_id = {a["id"]: a for a in detect_desktop_apps()}
+    if app_key not in apps_by_id:
+        raise RuntimeError(f"Unsupported desktop app: {app_key}")
+    app_info = apps_by_id[app_key]
+    if app_key == "orca":
+        res = open_in_orca(paths, root, single_instance=single_instance)
+        return app_info["name"], res
+
+    raw_list = [paths] if isinstance(paths, str) else list(paths)
+    abs_list = []
+    for p in raw_list:
+        ap = os.path.abspath(p)
+        if not _inside(root, ap) or not os.path.isfile(ap):
+            raise RuntimeError("Refused to open a file outside the plugin output folder.")
+        abs_list.append(ap)
+    if not abs_list:
+        raise RuntimeError("No valid model files to load.")
+
+    exe = app_info.get("exe") or ""
+    if not exe or not os.path.exists(exe):
+        raise RuntimeError(f"{app_info['name']} wurde auf diesem PC nicht gefunden / not installed.")
+
+    if sys.platform == "darwin" and exe.endswith(".app"):
+        subprocess.Popen(["open", "-a", exe, *abs_list], shell=False, close_fds=True)
+    else:
+        env, cwd = _child_environment()
+        subprocess.Popen([exe, *abs_list], shell=False, close_fds=True, env=env, cwd=cwd)
+    return app_info["name"], exe
+
+
 def reveal_folder(folder: str) -> None:
     folder = os.path.abspath(folder)
     os.makedirs(folder, exist_ok=True)
@@ -463,6 +598,8 @@ INJECTED_BRIDGE_SCRIPT = r"""
   let lastExportKey = "";
   let lastExportTs = 0;
   let forceLoadNextSet = false;
+  let forceLoadNextPart = false;
+  let nextTargetApp = "orca";
 
   URL.createObjectURL = function (obj) {
     const url = origCreateObjectURL(obj);
@@ -506,6 +643,7 @@ INJECTED_BRIDGE_SCRIPT = r"""
     autoLoad: true,
     tourSeen: false,
     history: [],
+    apps: [],
     openFolder() { notifyParent({ event: "orca_cmd", payload: { command: "open_folder" } }); },
     toggleAutoLoad() {
       bridge.autoLoad = !bridge.autoLoad;
@@ -516,7 +654,25 @@ INJECTED_BRIDGE_SCRIPT = r"""
       showToast("Suche Studio-Update (n0w3-camper.pages.dev)...", false);
       notifyParent({ event: "orca_cmd", payload: { command: "refresh" } });
     },
-    loadPath(path) { notifyParent({ event: "orca_cmd", payload: { command: "load_path", path } }); },
+    exportToApp(appId, kind) {
+      nextTargetApp = String(appId || "orca");
+      const wantPart = kind === "part";
+      const btn = document.getElementById(wantPart ? "export" : "set");
+      if (btn && !btn.disabled) {
+        if (wantPart) forceLoadNextPart = true;
+        else forceLoadNextSet = true;
+        btn.click();
+        return;
+      }
+      nextTargetApp = "orca";
+      forceLoadNextSet = false;
+      forceLoadNextPart = false;
+      const msg = "Export noch nicht bereit (3D-Vorschau abwarten oder Modulüberlappung prüfen).";
+      showToast("✗ " + msg, true);
+    },
+    loadPath(path, appId) {
+      notifyParent({ event: "orca_cmd", payload: { command: "load_path", path, app: appId || "orca" } });
+    },
     openExternal(url) { notifyParent({ event: "orca_cmd", payload: { command: "open_external", url } }); },
     markTourSeen() {
       bridge.tourSeen = true;
@@ -533,6 +689,7 @@ INJECTED_BRIDGE_SCRIPT = r"""
       if (typeof d.auto_load === "boolean") bridge.autoLoad = d.auto_load;
       if (typeof d.tour_seen === "boolean") bridge.tourSeen = d.tour_seen;
       if (Array.isArray(d.history)) bridge.history = d.history;
+      if (Array.isArray(d.apps)) bridge.apps = d.apps;
       window.dispatchEvent(new Event("orca-bridge-updated"));
       return;
     }
@@ -576,22 +733,25 @@ INJECTED_BRIDGE_SCRIPT = r"""
         const lower = filename.toLowerCase();
         const isModel = lower.endsWith(".stl") || lower.endsWith(".3mf") || lower.endsWith(".obj") || lower.endsWith(".step");
         const isZip = lower.endsWith(".zip");
-        const forceFlag = forceLoadNextSet ? "1" : "0";
+        const forceFlag = (forceLoadNextSet || forceLoadNextPart) ? "1" : "0";
+        const targetApp = nextTargetApp || "orca";
         forceLoadNextSet = false;
+        forceLoadNextPart = false;
+        nextTargetApp = "orca";
 
         const endpoint = isZip
-          ? "/api/load_set?name=" + encodeURIComponent(filename) + "&force=" + forceFlag
+          ? "/api/load_set?name=" + encodeURIComponent(filename) + "&force=" + forceFlag + "&app=" + encodeURIComponent(targetApp)
           : isModel
-            ? "/api/load_model?name=" + encodeURIComponent(filename)
+            ? "/api/load_model?name=" + encodeURIComponent(filename) + "&force=" + forceFlag + "&app=" + encodeURIComponent(targetApp)
             : "/api/save_file?name=" + encodeURIComponent(filename);
 
         notifyParent({
           event: "progress",
           filename,
           text: isZip
-            ? ("Extracting & sending set (" + filename + ") to Prepare plate...")
+            ? ("Extracting & sending set (" + filename + ") -> " + targetApp + "...")
             : isModel
-              ? ("Sending " + filename + " to OrcaSlicer...")
+              ? ("Sending " + filename + " -> " + targetApp + "...")
               : ("Saving " + filename + "...")
         });
 
@@ -603,10 +763,11 @@ INJECTED_BRIDGE_SCRIPT = r"""
           .then(r => r.json())
           .then(res => {
             if (res && res.ok) {
+              const appLabel = res.app_name || "OrcaSlicer";
               if (isZip) {
                 const cnt = res.count || 0;
                 const msg = res.loaded
-                  ? ("✓ Set (" + cnt + " STLs) -> OrcaSlicer Prepare Plate!")
+                  ? ("✓ Set (" + cnt + " STLs) -> " + appLabel + "!")
                   : ("✓ Set saved (" + cnt + " STLs)");
                 showToast(msg, false);
                 notifyParent({
@@ -620,7 +781,7 @@ INJECTED_BRIDGE_SCRIPT = r"""
                 });
               } else {
                 const msg = isModel
-                  ? (res.loaded ? ("✓ " + res.filename + " -> OrcaSlicer Prepare Plate!") : ("✓ Saved " + res.filename))
+                  ? (res.loaded ? ("✓ " + res.filename + " -> " + appLabel + "!") : ("✓ Saved " + res.filename))
                   : ("✓ Saved " + res.filename);
                 showToast(msg, false);
                 notifyParent({
@@ -781,6 +942,7 @@ class _LocalStudioServer:
                             qs = urllib.parse.parse_qs(parsed.query)
                             raw_name = (qs.get("name") or ["n0w3-Camper.zip"])[0]
                             force_load = (qs.get("force") or ["0"])[0] == "1"
+                            target_app = (qs.get("app") or ["orca"])[0].strip().lower()
                             zip_fname = _sanitize_filename(raw_name)
                             payload = self.rfile.read(length)
 
@@ -833,8 +995,10 @@ class _LocalStudioServer:
                                 raise RuntimeError("No STL/3MF models found inside the exported set ZIP.")
 
                             loaded = False
-                            if force_load or cfg.get("auto_load_into_plate", True):
-                                open_in_orca(
+                            app_name = "OrcaSlicer / OrcaMCP"
+                            if force_load or target_app != "orca" or cfg.get("auto_load_into_plate", True):
+                                app_name, _ = open_in_desktop_app(
+                                    target_app,
                                     extracted_paths,
                                     root,
                                     single_instance=bool(cfg.get("single_instance_handoff", True)),
@@ -854,6 +1018,8 @@ class _LocalStudioServer:
                                     "count": len(extracted_paths),
                                     "filenames": extracted_names,
                                     "loaded": loaded,
+                                    "app": target_app,
+                                    "app_name": app_name,
                                     "size_kb": round(len(payload) / 1024.0, 1),
                                     "history": hist,
                                 },
@@ -871,6 +1037,8 @@ class _LocalStudioServer:
                             return
                         qs = urllib.parse.parse_qs(parsed.query)
                         raw_name = (qs.get("name") or ["camper_part.stl"])[0]
+                        force_load = (qs.get("force") or ["0"])[0] == "1"
+                        target_app = (qs.get("app") or ["orca"])[0].strip().lower()
                         fname = _sanitize_filename(raw_name)
                         payload = self.rfile.read(length)
 
@@ -886,8 +1054,16 @@ class _LocalStudioServer:
                         os.replace(part_path, dest)
 
                         loaded = False
-                        if parsed.path == "/api/load_model" and cfg.get("auto_load_into_plate", True):
-                            open_in_orca(dest, root, single_instance=bool(cfg.get("single_instance_handoff", True)))
+                        app_name = "OrcaSlicer / OrcaMCP"
+                        if parsed.path == "/api/load_model" and (
+                            force_load or target_app != "orca" or cfg.get("auto_load_into_plate", True)
+                        ):
+                            app_name, _ = open_in_desktop_app(
+                                target_app,
+                                dest,
+                                root,
+                                single_instance=bool(cfg.get("single_instance_handoff", True)),
+                            )
                             loaded = True
 
                         hist = owner.page_ref.record_history(dest, fname, round(len(payload) / 1024.0, 1))
@@ -898,6 +1074,8 @@ class _LocalStudioServer:
                                 "filename": fname,
                                 "path": dest,
                                 "loaded": loaded,
+                                "app": target_app,
+                                "app_name": app_name,
                                 "size_kb": round(len(payload) / 1024.0, 1),
                                 "history": hist,
                             },
@@ -1297,6 +1475,7 @@ class CamperDoorOrganizerPage(orca.pages.PagesPluginCapabilityBase):
                     "auto_load": bool(cfg.get("auto_load_into_plate", True)),
                     "tour_seen": bool(cfg.get("tour_seen", False)),
                     "history": hist,
+                    "apps": desktop_apps_public(),
                 })
             elif cmd == "set_tour_seen":
                 with self._lock:
@@ -1326,13 +1505,19 @@ class CamperDoorOrganizerPage(orca.pages.PagesPluginCapabilityBase):
                 self._post({"command": "status", "text": f"Auto-Load {'ON' if val else 'OFF'}.", "kind": "ok"})
             elif cmd == "load_path":
                 target = str(msg.get("path") or "")
+                target_app = str(msg.get("app") or "orca").strip().lower()
                 cfg = self.current_config()
                 root = _output_root(cfg)
                 if not target or not os.path.isfile(target):
                     self._post({"command": "status", "text": "File no longer exists on disk.", "kind": "err"})
                     return
-                open_in_orca(target, root, single_instance=bool(cfg.get("single_instance_handoff", True)))
-                self._post({"command": "status", "text": f"✓ Loaded {os.path.basename(target)} onto build plate!", "kind": "ok"})
+                app_name, _ = open_in_desktop_app(
+                    target_app,
+                    target,
+                    root,
+                    single_instance=bool(cfg.get("single_instance_handoff", True)),
+                )
+                self._post({"command": "status", "text": f"✓ Loaded {os.path.basename(target)} -> {app_name}!", "kind": "ok"})
             elif cmd == "open_folder":
                 reveal_folder(_output_root(self.current_config()))
                 self._post({"command": "status", "text": "Opened output folder.", "kind": "ok"})
